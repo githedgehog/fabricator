@@ -3797,6 +3797,7 @@ func runIPerf3Test(ctx context.Context, opts TestConnectivityOpts, from, to stri
 		"receiveSpeed", asMbps(fwdRcvd.BitsPerSecond),
 		"sent", asMB(float64(fwdSent.Bytes)),
 		"received", asMB(float64(fwdRcvd.Bytes)),
+		"retransmits", fwdSent.Retransmits,
 		"minSpeed", asMbps(iPerfsMinSpeed * 1_000_000),
 	}
 	if bidir {
@@ -3804,6 +3805,7 @@ func runIPerf3Test(ctx context.Context, opts TestConnectivityOpts, from, to stri
 			logArgs,
 			"reverseSendSpeed", asMbps(report.End.SumSentBidirReverse.BitsPerSecond),
 			"reverseReceiveSpeed", asMbps(report.End.SumReceivedBidirReverse.BitsPerSecond),
+			"reverseRetransmits", report.End.SumSentBidirReverse.Retransmits,
 		)
 	}
 	slog.Debug("IPerf3 result", logArgs...)
@@ -4191,6 +4193,8 @@ type iperf3ReportEnd struct {
 type iperf3ReportSum struct {
 	Bytes         int64   `json:"bytes"`
 	BitsPerSecond float64 `json:"bits_per_second"`
+	// TCP-only, set on the sending side's sums.
+	Retransmits int64 `json:"retransmits"`
 	// UDP-only fields (populated by iperf3 -u).
 	Packets     int64   `json:"packets"`
 	LostPackets int64   `json:"lost_packets"`
