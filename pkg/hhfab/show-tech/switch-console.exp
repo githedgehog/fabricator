@@ -191,7 +191,7 @@ proc run_cmd {cmd prompt prompt_timeout} {
 }
 
 if {$logged_in} {
-    set control_ip "172.30.0.1"
+    set control_ip ""
     if {[info exists env(CONTROL_PLANE_IP)]} {
         set control_ip $env(CONTROL_PLANE_IP)
     }
@@ -223,7 +223,9 @@ if {$logged_in} {
         run_cmd "tail -n 100 /var/log/agent.log" $prompt_re $prompt_timeout
         run_cmd "systemctl status hedgehog-alloy --no-pager" $prompt_re $prompt_timeout
         run_cmd "sudo -n tail -n 100 /var/log/syslog" $prompt_re $prompt_timeout
-        run_cmd "ping -c 3 -I mgmt $control_ip" $prompt_re $prompt_timeout
+        if {$control_ip ne ""} {
+            run_cmd "ping -c 3 -I mgmt $control_ip" $prompt_re $prompt_timeout
+        }
         # last, as nv can hang
         run_cmd "nv config history | head -40" $prompt_re $prompt_timeout
     } else {
@@ -237,7 +239,9 @@ if {$logged_in} {
         run_cmd "tail -n 100 /var/log/agent.log" $prompt_re $prompt_timeout
         run_cmd "systemctl status hedgehog-alloy --no-pager" $prompt_re $prompt_timeout
         run_cmd "tail -n 100 /var/log/syslog" $prompt_re $prompt_timeout
-        run_cmd "ping -c 3 $control_ip" $prompt_re $prompt_timeout
+        if {$control_ip ne ""} {
+            run_cmd "ping -c 3 $control_ip" $prompt_re $prompt_timeout
+        }
     }
 } else {
     log_message "EXP-DBG" "Not logged in; skipping console commands"

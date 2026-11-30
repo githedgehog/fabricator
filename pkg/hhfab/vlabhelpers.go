@@ -739,8 +739,6 @@ var externalSwitchScript []byte
 //go:embed show-tech/external.sh
 var externalScript []byte
 
-const ControlPlaneAPIIP = "172.30.0.5"
-
 type ShowTechScript struct {
 	Scripts map[VMType][]byte
 }
@@ -927,7 +925,13 @@ func (c *Config) VLABShowTech(ctx context.Context, vlab *VLAB, opts ShowTechOpts
 	}
 	hasServerCredentials := os.Getenv(VLABEnvServerUsername) != "" && os.Getenv(VLABEnvServerPassword) != ""
 
-	controlPlaneIP := ControlPlaneAPIIP
+	// switches reach the control node on its VIP, which depends on the management subnet
+	controlPlaneIP := ""
+	if vip, err := c.Fab.Spec.Config.Control.VIP.Parse(); err == nil {
+		controlPlaneIP = vip.Addr().String()
+	} else {
+		slog.Warn("Skipping control VIP ping in switch console show-tech", "err", err)
+	}
 
 	var successCount atomic.Int32
 
@@ -1278,9 +1282,8 @@ func (c *Config) collectSwitchConsoleDiagnostics(ctx context.Context, name strin
 		"HHFAB_BIN="+self,
 		"SWITCH_DIAG_REASON="+reason,
 	)
-	if controlPlaneIP != "" {
-		cmd.Env = append(cmd.Env, "CONTROL_PLANE_IP="+controlPlaneIP)
-	}
+	// always set, so an empty value overrides one inherited from the environment and skips the ping
+	cmd.Env = append(cmd.Env, "CONTROL_PLANE_IP="+controlPlaneIP)
 
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("running console diagnostics expect script for %s: %w", name, err)
