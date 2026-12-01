@@ -254,7 +254,7 @@ export CUMULUS_VX_VERSION_UPSTREAM="${CUMULUS_VX_VERSION:1}"
 cp cumulus-linux-${CUMULUS_VX_VERSION_UPSTREAM}-vx-amd64.qcow2 cumulus-linux-vx-amd64.qcow2
 oras push ghcr.io/githedgehog/cumulus-private/cumulus-vx-img:${CUMULUS_VX_VERSION} cumulus-linux-vx-amd64.qcow2
 
-export CUMULUS_MLX_VERSION="v5.18.3"
+export CUMULUS_MLX_VERSION="v5.19.0"
 export CUMULUS_MLX_VERSION_UPSTREAM="${CUMULUS_MLX_VERSION:1}"
 
 echo "$(cut -d' ' -f1 cumulus-linux-${CUMULUS_MLX_VERSION_UPSTREAM}-mlx-amd64.bin.sha256)  cumulus-linux-${CUMULUS_MLX_VERSION_UPSTREAM}-mlx-amd64.bin" | shasum -a 256 -c
