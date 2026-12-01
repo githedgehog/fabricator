@@ -2673,6 +2673,12 @@ const (
 	iperf3Streams = 4
 	// vsIPerfsMaxSpeed is the iperf3 speed limit in Mbps per direction when all switches are VS
 	vsIPerfsMaxSpeed = 10
+	// cmlsVXIPerfsMinSpeed is the iperf3 min speed in Mbps when all switches are Cumulus VX, it usually does 1+ Gbps but
+	// drops below 100 Mbps on loaded CI runners
+	cmlsVXIPerfsMinSpeed = 50
+	// cmlsVXIPerfsMaxSpeed is the iperf3 speed limit in Mbps per direction when all switches are Cumulus VX, to keep it
+	// from loading the runner
+	cmlsVXIPerfsMaxSpeed = 200
 )
 
 func (c *Config) prepareConnectivityTest(ctx context.Context, vlab *VLAB, opts *TestConnectivityOpts) (map[string]*sshutil.Config, kclient.Client, func(), error) {
@@ -2714,9 +2720,9 @@ func (c *Config) prepareConnectivityTest(ctx context.Context, vlab *VLAB, opts *
 			// VS forwards in userspace, so keep iperf3 from loading it much, about what it did with GRO on
 			opts.IPerfsMaxSpeed = vsIPerfsMaxSpeed
 		} else {
-			slog.Warn("All switches are Cumulus VX, setting IPerf min speed to 400")
-			// Seems like Cumulus VX shows 700+ Mbps on iPerf quite reliably
-			opts.IPerfsMinSpeed = 400
+			slog.Warn("All switches are Cumulus VX, limiting IPerf speed", "minSpeed", cmlsVXIPerfsMinSpeed, "maxSpeed", cmlsVXIPerfsMaxSpeed)
+			opts.IPerfsMinSpeed = cmlsVXIPerfsMinSpeed
+			opts.IPerfsMaxSpeed = cmlsVXIPerfsMaxSpeed
 		}
 	}
 
