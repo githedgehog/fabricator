@@ -287,9 +287,9 @@ jobs:
       - test-build
     uses: ./.github/workflows/run-vlab.yaml
     with:
-      # if pull_request: skip hlab if not ci:+hlab, skip vlab if ci:-vlab, skip upgrade if ci:-upgrade
+      # if pull_request: skip hlab if not ci:+hlab, skip vlab if ci:-vlab, skip upgrade if ci:-upgrade,
+      # skip cumulus if ci:-cmls
       # if workflow_dispatch: skip hlab if hlab input is false
-      # cumulus only runs on pull_request with ci:+cmls for now
       skip: >-
         ${{
           github.event_name == 'pull_request'
@@ -297,10 +297,10 @@ jobs:
             matrix.hybrid && !contains(github.event.pull_request.labels.*.name, 'ci:+hlab')
             || !matrix.hybrid && contains(github.event.pull_request.labels.*.name, 'ci:-vlab')
             || matrix.upgradefrom && contains(github.event.pull_request.labels.*.name, 'ci:-upgrade')
+            || matrix.nos == 'cmls' && contains(github.event.pull_request.labels.*.name, 'ci:-cmls')
           )
           || github.event_name == 'workflow_dispatch'
           && !!matrix.hybrid && inputs.hlab != true
-          || matrix.nos == 'cmls' && !contains(github.event.pull_request.labels.*.name, 'ci:+cmls')
         }}
       fabricatorref: ${{ github.ref }}
       fabricmode: spine-leaf
