@@ -301,6 +301,8 @@ func (testCtx *VPCPeeringTestCtx) pingStaticExternal(ctx context.Context, source
 type vpcAttachedServer struct {
 	server   string
 	switches []string
+	// hostBGP is set when the attachment is in a hostBGP subnet
+	hostBGP bool
 }
 
 // staticExternalSelection is everything staticExternalTest needs to run: the connection whose
@@ -326,8 +328,9 @@ type staticExternalSelection struct {
 // replace with the static external, along with the VPCs and servers the test needs. Candidates are
 // considered in name order and the first usable one wins: replacing a server takes it out of its
 // VPC, so a candidate that leaves fewer than 2 VPCs with an attached server is passed over, as is
-// one whose connection does not have exactly one VPCAttachment. Fails with errNotEnoughVPCs when
-// no candidate is usable.
+// one whose connection does not have exactly one VPCAttachment or whose subnet is hostBGP. A server
+// in a hostBGP subnet is not used to ping from either. Fails with errNotEnoughVPCs when no candidate
+// is usable.
 func selectStaticExternalTarget(ctx context.Context, kube kclient.Client, candidates []wiringapi.Connection, vpcList *vpcapi.VPCList) (*staticExternalSelection, error) {
 	attachList := &vpcapi.VPCAttachmentList{}
 	if err := kube.List(ctx, attachList, kclient.InNamespace(kmetav1.NamespaceDefault)); err != nil {
@@ -340,6 +343,16 @@ func selectStaticExternalTarget(ctx context.Context, kube kclient.Client, candid
 	conns := make(map[string]*wiringapi.Connection, len(connList.Items))
 	for i := range connList.Items {
 		conns[connList.Items[i].Name] = &connList.Items[i]
+	}
+
+	// the subnets with hostBGP enabled, keyed by "<vpc>/<subnet>"
+	hostBGPSubnets := map[string]bool{}
+	for i := range vpcList.Items {
+		for name, subnet := range vpcList.Items[i].Spec.Subnets {
+			if subnet != nil && subnet.HostBGP {
+				hostBGPSubnets[vpcList.Items[i].Name+"/"+name] = true
+			}
+		}
 	}
 
 	// index the servers attached to each VPC once, so the candidate loop below is in-memory only
@@ -357,7 +370,11 @@ func selectStaticExternalTarget(ctx context.Context, kube kclient.Client, candid
 			return nil, fmt.Errorf("expected 1 server for connection %s, got %d", conn.Name, len(servers)) //nolint:err113
 		}
 		vpcName := attach.Spec.VPCName()
-		byVPC[vpcName] = append(byVPC[vpcName], vpcAttachedServer{server: servers[0], switches: switches})
+		byVPC[vpcName] = append(byVPC[vpcName], vpcAttachedServer{
+			server:   servers[0],
+			switches: switches,
+			hostBGP:  hostBGPSubnets[vpcName+"/"+attach.Spec.SubnetName()],
+		})
 		attachOfConn[conn.Name] = attach
 		attachCount[conn.Name]++
 	}
@@ -388,12 +405,26 @@ func selectStaticExternalTarget(ctx context.Context, kube kclient.Client, candid
 
 		target := c.Spec.Unbundled.Link.Server.DeviceName()
 		attach := attachOfConn[c.Name]
+
+		// a hostBGP subnet (every multihomed server has one) has no DHCP, so the revert, which brings the
+		// server back with hhnet vlan, would leave it without an address
+		if hostBGPSubnets[attach.Spec.VPCName()+"/"+attach.Spec.SubnetName()] {
+			slog.Debug("Skipping candidate, its subnet is hostBGP", "connection", c.Name, "vpc", attach.Spec.VPCName(), "subnet", attach.Spec.SubnetName())
+
+			continue
+		}
+
 		sel := &staticExternalSelection{conn: c, attach: attach, targetVPC: attach.Spec.VPCName(), routeCheckSw: map[string]bool{}}
 		for j := range vpcList.Items {
 			vpc := &vpcList.Items[j]
 			for _, s := range byVPC[vpc.Name] {
 				// the target server is about to be replaced, so it cannot be tested from
 				if s.server == target {
+					continue
+				}
+				// the static external pings do not bind a source, and on a hostBGP server the kernel
+				// does not pick the VIP, so the reply would not come back
+				if s.hostBGP {
 					continue
 				}
 				if sel.inVPC == nil {
@@ -431,7 +462,7 @@ func selectStaticExternalTarget(ctx context.Context, kube kclient.Client, candid
  * 3. delete the unbundled connection
  * 4. create a new static external connection, using the port which is connected to the target server
  * 5. specify that the static external is within an existing vpc, i.e. vpc1
- * 6. ssh into target server, cleanup with hhfctl, then add the address specified in the static external, i.e. 172.31.255.1/24, to en2ps1 + set it up
+ * 6. ssh into target server, cleanup with hhnet, then add the address specified in the static external, i.e. 172.31.255.1/24, to the server port of the connection + set it up
  * 6a. add a default route via the nexthop specified in the static external, i.e. 172.31.255.5
  * 6b. add dummy interfaces within the subnets specified in the static external, e.g. 10.199.0.100/32
  * 7. select a server in vpc1, ssh into it and perform the following tests (should succeed):
@@ -633,15 +664,15 @@ func staticExternalTest(ctx context.Context, testCtx *VPCPeeringTestCtx, _ *Conn
 		return false, reverts, fmt.Errorf("waiting for ready: %w", err)
 	}
 
-	// Add address and default route to en2ps1 on the server
-	slog.Debug("Adding address and default route to en2ps1 on the server", "server", targetServer)
+	// Add address and default route to the port facing the switch on the server
+	slog.Debug("Adding address and default route to the server port", "server", targetServer, "port", serverPortName)
 	if _, stderr, err := targetServerSSH.Run(ctx, "/opt/bin/hhnet cleanup"); err != nil {
 		return false, reverts, fmt.Errorf("cleaning up server via hhnet: %w: %s", err, stderr)
 	}
-	if _, stderr, err := targetServerSSH.Run(ctx, fmt.Sprintf("sudo ip addr add %s/%s dev enp2s1", StaticExternalNH, StaticExternalPL)); err != nil {
+	if _, stderr, err := targetServerSSH.Run(ctx, fmt.Sprintf("sudo ip addr add %s/%s dev %s", StaticExternalNH, StaticExternalPL, serverPortName)); err != nil {
 		return false, reverts, fmt.Errorf("adding address to server: %w: %s", err, stderr)
 	}
-	if _, stderr, err := targetServerSSH.Run(ctx, "sudo ip link set dev enp2s1 up"); err != nil {
+	if _, stderr, err := targetServerSSH.Run(ctx, fmt.Sprintf("sudo ip link set dev %s up", serverPortName)); err != nil {
 		return false, reverts, fmt.Errorf("setting up server interface: %w: %s", err, stderr)
 	}
 	if _, stderr, err := targetServerSSH.Run(ctx, fmt.Sprintf("sudo ip route add default via %s", StaticExternalIP)); err != nil {
@@ -654,9 +685,9 @@ func staticExternalTest(ctx context.Context, testCtx *VPCPeeringTestCtx, _ *Conn
 	if _, stderr, err := targetServerSSH.Run(ctx, fmt.Sprintf("sudo ip addr add %s/32 dev dummy0", StaticExternalDummyIface)); err != nil {
 		return false, reverts, fmt.Errorf("adding address to dummy interface on server: %w: %s", err, stderr)
 	}
-	reverts = append(reverts, func(_ context.Context) error {
-		slog.Debug("Removing address and default route from en2ps1 on the server", "server", targetServer)
-		if _, stderr, err := targetServerSSH.Run(ctx, fmt.Sprintf("sudo ip addr del %s/%s dev enp2s1", StaticExternalNH, StaticExternalPL)); err != nil {
+	reverts = append(reverts, func(ctx context.Context) error {
+		slog.Debug("Removing address and default route from the server port", "server", targetServer, "port", serverPortName)
+		if _, stderr, err := targetServerSSH.Run(ctx, fmt.Sprintf("sudo ip addr del %s/%s dev %s", StaticExternalNH, StaticExternalPL, serverPortName)); err != nil {
 			return fmt.Errorf("removing address from %s: %w: %s", targetServer, err, stderr)
 		}
 		if _, stderr, err := targetServerSSH.Run(ctx, "sudo ip link del dev dummy0"); err != nil {
