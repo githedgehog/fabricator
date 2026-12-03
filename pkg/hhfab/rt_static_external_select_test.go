@@ -24,6 +24,7 @@ type seServer struct {
 	vpc       string
 	subnet    string
 	unbundled bool
+	hostBGP   bool
 }
 
 // seUnbundledConn builds an unbundled server-to-switch connection, the kind staticExternalTest
@@ -88,6 +89,15 @@ func seFixture(t *testing.T, servers []seServer, revCandidates, revVPCs bool) (k
 	vpcNames := []string{}
 	candidates := []wiringapi.Connection{}
 
+	// the subnets each VPC holds, keyed by VPC name
+	vpcSubnets := map[string]map[string]*vpcapi.VPCSubnet{}
+	for _, s := range servers {
+		if vpcSubnets[s.vpc] == nil {
+			vpcSubnets[s.vpc] = map[string]*vpcapi.VPCSubnet{}
+		}
+		vpcSubnets[s.vpc][s.subnet] = &vpcapi.VPCSubnet{HostBGP: s.hostBGP}
+	}
+
 	for _, s := range servers {
 		var conn *wiringapi.Connection
 		if s.unbundled {
@@ -102,6 +112,7 @@ func seFixture(t *testing.T, servers []seServer, revCandidates, revVPCs bool) (k
 			vpcNames = append(vpcNames, s.vpc)
 			objs = append(objs, &vpcapi.VPC{
 				Name: s.vpc, Namespace: kmetav1.NamespaceDefault,
+				Spec: vpcapi.VPCSpec{Subnets: vpcSubnets[s.vpc]},
 			})
 		}
 
@@ -123,6 +134,7 @@ func seFixture(t *testing.T, servers []seServer, revCandidates, revVPCs bool) (k
 	for _, name := range vpcNames {
 		vpcList.Items = append(vpcList.Items, vpcapi.VPC{
 			Name: name, Namespace: kmetav1.NamespaceDefault,
+			Spec: vpcapi.VPCSpec{Subnets: vpcSubnets[name]},
 		})
 	}
 
@@ -156,6 +168,9 @@ func TestSelectStaticExternalTarget(t *testing.T) {
 		wantTarget string
 		wantIn     string
 		wantOthr   string
+		// the servers to ping from, checked when set
+		wantInSrv   string
+		wantOthrSrv string
 	}{
 		{
 			name:       "picks the only feasible candidate",
@@ -179,6 +194,39 @@ func TestSelectStaticExternalTarget(t *testing.T) {
 			wantTarget: "vpc-01",
 			wantIn:     "vpc-01",
 			wantOthr:   "vpc-02",
+		},
+		{
+			// a multihomed server sits in a hostBGP subnet with no DHCP, so it cannot be restored after
+			// the test and is passed over even though it is named first
+			name: "skips a candidate in a hostBGP subnet",
+			servers: []seServer{
+				{name: "server-1", sw: "ds5000-01", vpc: "vpc-01", subnet: "subnet-01"},
+				{name: "server-2", sw: "ds5000-02", vpc: "vpc-01", subnet: "subnet-02", unbundled: true, hostBGP: true},
+				{name: "server-3", sw: "ds5000-03", vpc: "vpc-02", subnet: "subnet-01"},
+				{name: "server-4", sw: "ds5000-04", vpc: "vpc-02", subnet: "subnet-02", unbundled: true},
+			},
+			wantConn:   "server-4--unbundled--ds5000-04",
+			wantTarget: "vpc-02",
+			wantIn:     "vpc-01",
+			wantOthr:   "vpc-02",
+		},
+		{
+			// the static external pings do not bind a source address, so a server in a hostBGP subnet is
+			// not used to ping from, in either VPC
+			name: "skips a source server in a hostBGP subnet",
+			servers: []seServer{
+				{name: "server-1", sw: "ds5000-01", vpc: "vpc-01", subnet: "subnet-01", hostBGP: true},
+				{name: "server-2", sw: "ds5000-02", vpc: "vpc-01", subnet: "subnet-02"},
+				{name: "server-3", sw: "ds5000-03", vpc: "vpc-02", subnet: "subnet-01", hostBGP: true},
+				{name: "server-4", sw: "ds5000-04", vpc: "vpc-02", subnet: "subnet-02", unbundled: true},
+				{name: "server-5", sw: "ds5000-05", vpc: "vpc-02", subnet: "subnet-03"},
+			},
+			wantConn:    "server-4--unbundled--ds5000-04",
+			wantTarget:  "vpc-02",
+			wantIn:      "vpc-01",
+			wantOthr:    "vpc-02",
+			wantInSrv:   "server-2",
+			wantOthrSrv: "server-5",
 		},
 		{
 			name: "no candidate leaves 2 VPCs with an attached server",
@@ -244,6 +292,12 @@ func TestSelectStaticExternalTarget(t *testing.T) {
 				}
 				if sel.otherServer == target {
 					t.Errorf("otherServer %s is the server being replaced", sel.otherServer)
+				}
+				if tt.wantInSrv != "" && sel.inServer != tt.wantInSrv {
+					t.Errorf("inServer: expected %s, got %s", tt.wantInSrv, sel.inServer)
+				}
+				if tt.wantOthrSrv != "" && sel.otherServer != tt.wantOthrSrv {
+					t.Errorf("otherServer: expected %s, got %s", tt.wantOthrSrv, sel.otherServer)
 				}
 			})
 		}
