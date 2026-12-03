@@ -275,14 +275,15 @@ proc cumulus_select_onie_install {} {
 			}
 		}
 
-		# ONIE is the third entry, Home in case the default entry is another one
+		# ONIE is the last entry, but the menu also lists the Cumulus partitions once there are two installs: Home in
+		# case the default entry is another one, then more Down presses than there are entries (the menu does not wrap)
 		sleep 1
 		send -- "$KEY_HOME"
 		sleep 0.3
-		send -- "$KEY_DOWN"
-		sleep 0.3
-		send -- "$KEY_DOWN"
-		sleep 0.3
+		for {set i 0} {$i < 8} {incr i} {
+			send -- "$KEY_DOWN"
+			sleep 0.3
+		}
 		send "\r"
 
 		# not "*ONIE", which the Cumulus menu redraw matches too
