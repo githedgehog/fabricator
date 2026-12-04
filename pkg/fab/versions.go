@@ -53,7 +53,7 @@ var Versions = fabapi.Versions{
 		K3s:               "v1.37.3-k3s1",
 		Zot:               "v2.1.21",
 		ZotChart:          "v0.1.67-hh1",
-		CertManager:       "v1.21.2",
+		CertManager:       "v1.21.3",
 		K9s:               "v0.50.18",
 		Toolbox:           "v0.16.0",
 		ReloaderChart:     "2.2.17",
