@@ -20,7 +20,7 @@ const (
 	Release = "26.06.0"
 
 	// Fabric version used for all fabric components
-	FabricVersion = meta.Version("v0.146.4")
+	FabricVersion = meta.Version("v0-fd6e213be")
 
 	// Gateway Dataplane version (including WASM validator and FRR)
 	DataplaneVersion = meta.Version("v0.39.0")
