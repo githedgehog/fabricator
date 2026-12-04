@@ -1190,7 +1190,7 @@ func (c *Config) SetupVPCs(ctx context.Context, vlab *VLAB, opts SetupVPCsOpts) 
 		}
 
 		for _, ac := range attachConns {
-			attachName := fmt.Sprintf("%s--%s--%s", ac.Name, vpcName, subnetName)
+			attachName := vpcAttachmentName(ac.Name, vpcName, subnetName)
 			attachNames[attachName] = true
 			attachAnns := map[string]string{}
 			if useP2P {
