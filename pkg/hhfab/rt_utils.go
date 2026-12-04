@@ -5,7 +5,9 @@ package hhfab
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +22,7 @@ import (
 
 	agentapi "go.githedgehog.com/fabric/api/agent/v1beta1"
 	gwapi "go.githedgehog.com/fabric/api/gateway/v1alpha1"
+	"go.githedgehog.com/fabric/api/meta"
 	vpcapi "go.githedgehog.com/fabric/api/vpc/v1beta1"
 	wiringapi "go.githedgehog.com/fabric/api/wiring/v1beta1"
 	fabapi "go.githedgehog.com/fabricator/api/fabricator/v1beta1"
@@ -1668,10 +1671,27 @@ func (a *vpcSubnetAllocator) allocSubnet() (netip.Prefix, error) {
 	return p, nil
 }
 
-// makeVPCAttachment creates a VPCAttachment with the standard {conn}--{vpc}--{subnet} naming.
+// vpcAttachmentName returns the standard {conn}--{vpc}--{subnet} name. When that exceeds the
+// fabric name limit, the connection part is cut and followed by a hash of the full name, so the
+// result stays deterministic and unique per connection, VPC and subnet.
+func vpcAttachmentName(connName, vpcName, subnetName string) string {
+	name := fmt.Sprintf("%s--%s--%s", connName, vpcName, subnetName)
+	if len(name) <= meta.MaxNameLength {
+		return name
+	}
+
+	sum := sha256.Sum256([]byte(name))
+	suffix := fmt.Sprintf("-%s--%s--%s", hex.EncodeToString(sum[:])[:8], vpcName, subnetName)
+	keep := max(meta.MaxNameLength-len(suffix), 1)
+	prefix := strings.TrimRight(connName[:min(keep, len(connName))], "-.")
+
+	return prefix + suffix
+}
+
+// makeVPCAttachment creates a VPCAttachment named by vpcAttachmentName.
 func makeVPCAttachment(connName, vpcName, subnetName string) *vpcapi.VPCAttachment {
 	return &vpcapi.VPCAttachment{
-		Name:      fmt.Sprintf("%s--%s--%s", connName, vpcName, subnetName),
+		Name:      vpcAttachmentName(connName, vpcName, subnetName),
 		Namespace: kmetav1.NamespaceDefault,
 		Spec: vpcapi.VPCAttachmentSpec{
 			Connection: connName,
