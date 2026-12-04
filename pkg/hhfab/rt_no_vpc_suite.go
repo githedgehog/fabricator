@@ -1120,7 +1120,11 @@ func hostBGPTest(ctx context.Context, testCtx *VPCPeeringTestCtx, _ *Connectivit
 			hostBGP.B = hbgp
 		}
 		for i := range mhConns.Items {
-			allAttaches = append(allAttaches, makeVPCAttachment(mhConns.Items[i].Name, vpcName, "subnet-01"))
+			att, err := makeVPCAttachment(&mhConns.Items[i], mhConns.Items, vpcName, "subnet-01")
+			if err != nil {
+				return false, reverts, err
+			}
+			allAttaches = append(allAttaches, att)
 		}
 	}
 
@@ -1202,14 +1206,20 @@ func hostBGPTest(ctx context.Context, testCtx *VPCPeeringTestCtx, _ *Connectivit
 			},
 		}
 		allVPCs = append(allVPCs, regularVPC)
+		var regularConn *wiringapi.Connection
 		switch vpcName {
 		case regularVPCAName:
 			regularVPCA.VPC = regularVPC
-			allAttaches = append(allAttaches, makeVPCAttachment(regularVPCA.Connection.Name, vpcName, regularSubnetID))
+			regularConn = regularVPCA.Connection
 		case regularVPCBName:
 			regularVPCB.VPC = regularVPC
-			allAttaches = append(allAttaches, makeVPCAttachment(regularVPCB.Connection.Name, vpcName, regularSubnetID))
+			regularConn = regularVPCB.Connection
 		}
+		att, err := makeVPCAttachment(regularConn, nil, vpcName, regularSubnetID)
+		if err != nil {
+			return false, reverts, err
+		}
+		allAttaches = append(allAttaches, att)
 	}
 
 	for _, regularVPC := range []*RegularVPC{&regularVPCA, &regularVPCB} {

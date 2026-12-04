@@ -752,6 +752,41 @@ func (c *Config) logLiveVPCAttachments(ctx context.Context, vpcName string) {
 	slog.Warn("VPC delete failed", "vpc", vpcName, "attachmentsListed", len(live.Items), "at", time.Now().Format(time.RFC3339Nano))
 }
 
+// vpcAttachmentName returns {server}--{vpc}--{subnet} for an attachment of conn. serverConns are
+// all the server's connections attached to the subnet; with more than one the server is
+// multihomed, each of them is unbundled, and the switch is added to tell them apart:
+// {server}--{switch}--{vpc}--{subnet}. Two of them to the same switch would get the same name,
+// so that is an error.
+func vpcAttachmentName(conn *wiringapi.Connection, serverConns []wiringapi.Connection, vpcName, subnetName string) (string, error) {
+	multihomed := len(serverConns) > 1
+	switches, servers, _, _, err := conn.Spec.Endpoints()
+	if err != nil {
+		return "", fmt.Errorf("getting endpoints of connection %q: %w", conn.Name, err)
+	}
+	if len(servers) != 1 {
+		return "", fmt.Errorf("connection %q has %d servers, expected 1", conn.Name, len(servers)) //nolint:err113
+	}
+
+	name := fmt.Sprintf("%s--%s--%s", servers[0], vpcName, subnetName)
+	if multihomed {
+		if conn.Spec.Unbundled == nil {
+			return "", fmt.Errorf("multihomed connection %q is not unbundled", conn.Name) //nolint:err113
+		}
+		for i := range serverConns {
+			other := &serverConns[i]
+			if other.Name != conn.Name && other.Spec.Unbundled != nil && other.Spec.Unbundled.Link.Switch.DeviceName() == switches[0] {
+				return "", fmt.Errorf("connections %q and %q of server %q both go to switch %q, so their attachments would have the same name", conn.Name, other.Name, servers[0], switches[0]) //nolint:err113
+			}
+		}
+		name = fmt.Sprintf("%s--%s--%s--%s", servers[0], switches[0], vpcName, subnetName)
+	}
+	if err := meta.ValidateName("vpc attachment", name); err != nil {
+		return "", fmt.Errorf("naming attachment of connection %q: %w", conn.Name, err)
+	}
+
+	return name, nil
+}
+
 // SetupVPCs creates VPCs and VPC attachments per opts, configures servers,
 // and returns one Endpoint per (server, vpc, subnet) attachment with the
 // discovered IP and HostBGP flag populated.
@@ -1190,7 +1225,10 @@ func (c *Config) SetupVPCs(ctx context.Context, vlab *VLAB, opts SetupVPCsOpts) 
 		}
 
 		for _, ac := range attachConns {
-			attachName := fmt.Sprintf("%s--%s--%s", ac.Name, vpcName, subnetName)
+			attachName, err := vpcAttachmentName(ac, conns.Items, vpcName, subnetName)
+			if err != nil {
+				return nil, nil, err
+			}
 			attachNames[attachName] = true
 			attachAnns := map[string]string{}
 			if useP2P {
