@@ -56,7 +56,9 @@ set KEY_UP   "\033\[A"
 set KEY_DOWN "\033\[B"
 set KEY_HOME "\033\[H"
 set KEY_PGUP "\033\[5~"
-set ONIE_HIGHLIGHT "*ONIE"
+# the ONIE entry of the NOS menu is "*ONIE" padded with spaces; a switch with no NOS shows ONIE's own menu instead,
+# with "*ONIE: Install OS" highlighted
+set ONIE_HIGHLIGHT {\*ONIE(: Install OS| )}
 set KEY_ESC  "\033"
 
 set ERROR_CONSOLE 1
@@ -362,8 +364,13 @@ if {$CUMULUS} {
 
 			set timeout 1
 			expect {
-				-ex $ONIE_HIGHLIGHT {
-					log_message "EXP-DBG" "ONIE option found"
+				-re $ONIE_HIGHLIGHT {
+					set onie_menu [string equal $expect_out(1,string) ": Install OS"]
+					if {$onie_menu} {
+						log_message "EXP-DBG" "ONIE GRUB menu detected, no NOS installed"
+					} else {
+						log_message "EXP-DBG" "ONIE option found"
+					}
 					set timeout -1
 
 					# Check connection before sending return
@@ -372,28 +379,30 @@ if {$CUMULUS} {
 						exit $ERROR_CONSOLE
 					}
 
-					# Second GRUB menu: ONIE selection
-					expect -timeout 10 -ex "Press enter to boot the selected OS" {
-						log_message "EXP-DBG" "Second GRUB menu fully rendered"
-						sleep 1
+					# Second GRUB menu: ONIE selection, unless the return above already selected "ONIE: Install OS"
+					if {!$onie_menu} {
+						expect -timeout 10 -ex "Press enter to boot the selected OS" {
+							log_message "EXP-DBG" "Second GRUB menu fully rendered"
+							sleep 1
 
-						# Select "ONIE: Install OS" which is the top option
-						if {[catch {send -- "$KEY_HOME"} err]} {
-							log_message "EXP-ERR" "Lost connection while sending second KEY_HOME: $err"
+							# Select "ONIE: Install OS" which is the top option
+							if {[catch {send -- "$KEY_HOME"} err]} {
+								log_message "EXP-ERR" "Lost connection while sending second KEY_HOME: $err"
+								exit $ERROR_CONSOLE
+							}
+							sleep 1
+
+							if {[catch {send "\r"} err]} {
+								log_message "EXP-ERR" "Lost connection while sending final return: $err"
+								exit $ERROR_CONSOLE
+							}
+						} timeout {
+							log_message "EXP-ERR" "Timeout waiting for second GRUB menu to be ready"
+							exit $ERROR_CONSOLE
+						} eof {
+							log_message "EXP-ERR" "Connection lost waiting for second GRUB menu"
 							exit $ERROR_CONSOLE
 						}
-						sleep 1
-
-						if {[catch {send "\r"} err]} {
-							log_message "EXP-ERR" "Lost connection while sending final return: $err"
-							exit $ERROR_CONSOLE
-						}
-					} timeout {
-						log_message "EXP-ERR" "Timeout waiting for second GRUB menu to be ready"
-						exit $ERROR_CONSOLE
-					} eof {
-						log_message "EXP-ERR" "Connection lost waiting for second GRUB menu"
-						exit $ERROR_CONSOLE
 					}
 
 					expect {
