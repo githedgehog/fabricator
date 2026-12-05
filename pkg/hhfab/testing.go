@@ -2658,6 +2658,11 @@ type TestConnectivityOpts struct {
 // links slower than the rest of the fabric
 const IPerfMinSpeedAnnotation = "hhfab.githedgehog.com/test-iperf-min-speed"
 
+// iperfCapHeadroom scales the annotated min speed into the total iperf3 rate limit. A faster peer overruns the egress
+// queue of a slower server port, the switch drops packets and the stream the slow server sends back dips under its
+// min speed. Capping the rate just above the min speed keeps the queue from overflowing.
+const iperfCapHeadroom = 1.05
+
 // The checks of a connectivity test share a budget of slots. An iperf3 run takes all of them, so it never overlaps any
 // other check: virtual switches forward in userspace and its traffic makes the pings running alongside it lose packets.
 const (
@@ -3687,6 +3692,14 @@ func checkIPerf(ctx context.Context, opts TestConnectivityOpts, from, to string,
 			iPerfsMinSpeed = min(iPerfsMinSpeed, speed)
 		}
 	}
+	iPerfsMaxSpeed := opts.IPerfsMaxSpeed
+	for _, name := range []string{from, to} {
+		if speed, ok := opts.serverIPerfsMinSpeed[name]; ok && speed > 0 {
+			if limit := speed * iperfCapHeadroom; iPerfsMaxSpeed == 0 || limit < iPerfsMaxSpeed {
+				iPerfsMaxSpeed = limit
+			}
+		}
+	}
 	var lastErrors []*IperfError
 	for attempt := 0; attempt <= iperf3SpeedRetries; attempt++ {
 		if attempt > 0 {
@@ -3707,7 +3720,7 @@ func checkIPerf(ctx context.Context, opts TestConnectivityOpts, from, to string,
 			}
 		}
 
-		ies := runIPerf3Test(ctx, opts, from, to, fromSSH, toIP, srcIP, iPerfsMinSpeed, bidir)
+		ies := runIPerf3Test(ctx, opts, from, to, fromSSH, toIP, srcIP, iPerfsMinSpeed, iPerfsMaxSpeed, bidir)
 		for _, ie := range ies {
 			ie.Why = expectationWhy(reachability)
 		}
@@ -3739,7 +3752,7 @@ func checkIPerf(ctx context.Context, opts TestConnectivityOpts, from, to string,
 	return lastErrors
 }
 
-func runIPerf3Test(ctx context.Context, opts TestConnectivityOpts, from, to string, fromSSH *sshutil.Config, toIP, srcIP netip.Addr, iPerfsMinSpeed float64, bidir bool) []*IperfError {
+func runIPerf3Test(ctx context.Context, opts TestConnectivityOpts, from, to string, fromSSH *sshutil.Config, toIP, srcIP netip.Addr, iPerfsMinSpeed, iPerfsMaxSpeed float64, bidir bool) []*IperfError {
 	minSpeedStr := asMbps(iPerfsMinSpeed * 1_000_000)
 	// Forward direction: client (`from`) sends to server (`to`).
 	fwd := &IperfError{Source: from, Destination: to, MinSpeed: minSpeedStr}
@@ -3759,9 +3772,9 @@ func runIPerf3Test(ctx context.Context, opts TestConnectivityOpts, from, to stri
 	// push the 768 MB server VM into ENOMEM during result aggregation. `docker exec` reuses the
 	// running container's namespaces and adds only the iperf3 client process itself.
 	cmd := fmt.Sprintf("sudo docker exec iperf3 timeout %d iperf3 -P %d -J -c %s -t %d", opts.IPerfsSeconds+25, iperf3Streams, toIP.String(), opts.IPerfsSeconds)
-	if opts.IPerfsMaxSpeed > 0 {
+	if iPerfsMaxSpeed > 0 {
 		// -b limits each stream
-		cmd += fmt.Sprintf(" -b %.0fK", opts.IPerfsMaxSpeed*1000/iperf3Streams)
+		cmd += fmt.Sprintf(" -b %.0fK", iPerfsMaxSpeed*1000/iperf3Streams)
 	}
 	if srcIP.IsValid() {
 		cmd += " -B " + srcIP.String()
