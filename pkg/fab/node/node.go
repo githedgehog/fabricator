@@ -140,6 +140,29 @@ func enforceK3sConfigs(ctx context.Context) error {
 	return nil
 }
 
+// EnforceControlRegistries writes the k3s registries config of a control node
+// and reports whether it replaced a different one that k3s might have already
+// loaded: k3s reads it only on start, and the install script doesn't restart
+// an already running k3s when nothing but this file changed.
+func EnforceControlRegistries(registries string) (bool, error) {
+	previous, err := os.ReadFile(k3s.KubeRegistriesPath)
+	if err != nil && !os.IsNotExist(err) {
+		return false, fmt.Errorf("reading file %q: %w", k3s.KubeRegistriesPath, err)
+	}
+	replaced := err == nil && string(previous) != registries
+
+	if _, err := enforceFile(k3s.KubeRegistriesPath, []byte(registries), 0o600); err != nil {
+		return false, fmt.Errorf("enforcing registries.yaml: %w", err)
+	}
+
+	return replaced, nil
+}
+
+// RestartK3sServer restarts the k3s server service.
+func RestartK3sServer(ctx context.Context) error {
+	return systemctlRestart(ctx, k3s.ServerServiceName)
+}
+
 func enforceFile(path string, expectedContent []byte, mode os.FileMode) (bool, error) {
 	actualContent, err := os.ReadFile(path)
 	if err != nil && !os.IsNotExist(err) {
