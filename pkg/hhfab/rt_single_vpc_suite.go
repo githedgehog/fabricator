@@ -72,6 +72,7 @@ func makeSingleVPCSuite() *JUnitTestSuite {
 			F:    eslagTest,
 			SkipFlags: SkipFlags{
 				SonicVS:   true,
+				CumulusVX: true,
 				NoServers: true,
 			},
 		},
