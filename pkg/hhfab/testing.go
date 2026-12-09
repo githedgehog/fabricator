@@ -2503,6 +2503,8 @@ type PingError struct {
 	Sent        int
 	Received    int
 	Lost        []int
+	Duplicates  int
+	DupSeqs     []int
 	CmdOutput   string
 	Msg         string
 }
@@ -2512,9 +2514,52 @@ func (pe *PingError) Error() string {
 	if len(pe.Lost) > 0 {
 		lost = fmt.Sprintf(", lost=%v", pe.Lost)
 	}
+	dups := ""
+	if pe.Duplicates > 0 {
+		dups = fmt.Sprintf(", +%d duplicates of icmp_seq %v", pe.Duplicates, pe.DupSeqs)
+	}
 
-	return fmt.Sprintf("ping %s -> %s: %s (sent %d, rcvd %d%s, expected %v%s)",
-		pe.Source, pe.Destination, pe.Msg, pe.Sent, pe.Received, lost, pe.Expected, whySuffix(pe.Why))
+	return fmt.Sprintf("ping %s -> %s: %s (sent %d, rcvd %d%s%s, expected %v%s)",
+		pe.Source, pe.Destination, pe.Msg, pe.Sent, pe.Received, lost, dups, pe.Expected, whySuffix(pe.Why))
+}
+
+// parsePingDuplicates returns the "+N duplicates" count from the ping summary
+// and the icmp_seq values of the "(DUP!)" reply lines, each once in the order
+// first seen. ping leaves duplicates out of its received count.
+func parsePingDuplicates(stdout string) (int, []int) {
+	count := 0
+	var seqs []int
+	seen := map[int]bool{}
+	for l := range strings.SplitSeq(stdout, "\n") {
+		if strings.Contains(l, "packets transmitted") {
+			for part := range strings.SplitSeq(l, ", ") {
+				if n, ok := strings.CutSuffix(strings.TrimSpace(part), " duplicates"); ok {
+					if v, err := strconv.Atoi(strings.TrimPrefix(n, "+")); err == nil {
+						count = v
+					}
+				}
+			}
+
+			continue
+		}
+		if !strings.Contains(l, "bytes from") || !strings.Contains(l, "(DUP!)") {
+			continue
+		}
+		_, after, ok := strings.Cut(l, "icmp_seq=")
+		if !ok {
+			continue
+		}
+		fields := strings.Fields(after)
+		if len(fields) == 0 {
+			continue
+		}
+		if n, err := strconv.Atoi(fields[0]); err == nil && !seen[n] {
+			seen[n] = true
+			seqs = append(seqs, n)
+		}
+	}
+
+	return count, seqs
 }
 
 // parsePingLostSeqs returns the ICMP sequence numbers in 1..sent that have no
@@ -2652,6 +2697,10 @@ type TestConnectivityOpts struct {
 
 	dpdkGateways         bool
 	serverIPerfsMinSpeed map[string]float64
+	// virtualSwitches is set when any switch is virtual (SONiC VS or Cumulus VX). Duplicated packets only warn there:
+	// virtual SONiC ESLAG leaves age a dual-homed server's MAC out every 600 s and flood its traffic until they learn
+	// it back, and the other leaf of the pair delivers a second copy.
+	virtualSwitches bool
 }
 
 // IPerfMinSpeedAnnotation on a Server caps the iperf3 min speed (Mbps) for tests it's part of, e.g. for servers on
@@ -2704,8 +2753,11 @@ func (c *Config) prepareConnectivityTest(ctx context.Context, vlab *VLAB, opts *
 	}
 	allVirtual := len(switches.Items) > 0
 	allCumulusVX := true
+	opts.virtualSwitches = false
 	for _, sw := range switches.Items {
-		if !slices.Contains(meta.VirtualSwitchProfiles, sw.Spec.Profile) {
+		if slices.Contains(meta.VirtualSwitchProfiles, sw.Spec.Profile) {
+			opts.virtualSwitches = true
+		} else {
 			allVirtual = false
 		}
 		if sw.Spec.Profile != meta.SwitchProfileCmlsVX {
@@ -2804,7 +2856,7 @@ func runPingIperfPair(ctx context.Context, opts TestConnectivityOpts, args pingI
 	}
 
 	var errs []error
-	if pe := checkPing(ctx, opts.PingsCount, args.Slots, args.From, args.To, args.FromSSH, args.ToIP, srcIP, args.Expected); pe != nil {
+	if pe := checkPing(ctx, opts.PingsCount, args.Slots, args.From, args.To, args.FromSSH, args.ToIP, srcIP, args.Expected, opts.virtualSwitches); pe != nil {
 		return append(errs, pe)
 	}
 
@@ -3533,7 +3585,7 @@ func retrySSHCmd(ctx context.Context, ssh *sshutil.Config, cmd string, target st
 	return stdout, stderr, nil
 }
 
-func checkPing(ctx context.Context, pingCount int, sem *semaphore.Weighted, from, to string, fromSSH *sshutil.Config, toIP netip.Addr, sourceIP *netip.Addr, expected Reachability) *PingError {
+func checkPing(ctx context.Context, pingCount int, sem *semaphore.Weighted, from, to string, fromSSH *sshutil.Config, toIP netip.Addr, sourceIP *netip.Addr, expected Reachability, virtualSwitches bool) *PingError {
 	if pingCount <= 0 {
 		return nil
 	}
@@ -3600,6 +3652,7 @@ func checkPing(ctx context.Context, pingCount int, sem *semaphore.Weighted, from
 	if pe.Received > 0 && pe.Sent != pe.Received {
 		pe.Lost = parsePingLostSeqs(stdout, pe.Sent)
 	}
+	pe.Duplicates, pe.DupSeqs = parsePingDuplicates(stdout)
 	if err != nil {
 		// Exit 126/127 means the shell never handed off to ping (missing binary,
 		// permission denied); any other non-ExitError means the command never
@@ -3619,49 +3672,62 @@ func checkPing(ctx context.Context, pingCount int, sem *semaphore.Weighted, from
 		return pe
 	}
 
-	pingOk := err == nil && pe.Sent == pe.Received
-	pingFail := err != nil && pe.Received == 0
+	pe.Msg = pingVerdict(pe, err, expected, virtualSwitches)
 
 	slog.Debug("Ping result", "from", from, "to", to,
-		"expected", expected.Reachable, "ok", pingOk, "fail", pingFail, "err", err, "stdout", stdout, "stderr", stderr)
+		"expected", expected.Reachable, "verdict", pe.Msg, "duplicates", pe.Duplicates, "err", err, "stdout", stdout, "stderr", stderr)
+
+	if pe.Msg == "" {
+		return nil
+	}
 
 	// When a ping that should have succeeded fails, surface the per-packet
 	// (timestamped, via -D) output at warn level so the loss pattern is visible
 	// next to the error without re-running with -v. Negative tests fail pings by
 	// design, so only do this when reachability was expected.
-	logExpectedFailure := func() {
-		if expected.Reachable {
-			slog.Warn("Ping failed (expected reachable)", "from", from, "to", to,
-				"sent", pe.Sent, "rcvd", pe.Received, "lost", pe.Lost, "stdout", stdout, "stderr", stderr)
-		}
+	if expected.Reachable {
+		slog.Warn("Ping failed (expected reachable)", "from", from, "to", to,
+			"sent", pe.Sent, "rcvd", pe.Received, "lost", pe.Lost, "duplicates", pe.Duplicates, "dupSeqs", pe.DupSeqs,
+			"stdout", stdout, "stderr", stderr)
 	}
 
+	return pe
+}
+
+// pingVerdict returns why the parsed ping fails the expectation, or "" when it
+// passes. cmdErr is the error of the ping command. A ping that should reach its
+// target fails on duplicate replies, except on virtual switches, where they are
+// logged as a warning (see TestConnectivityOpts.virtualSwitches).
+func pingVerdict(pe *PingError, cmdErr error, expected Reachability, virtualSwitches bool) string {
+	pingOk := cmdErr == nil && pe.Sent == pe.Received
+	pingFail := cmdErr != nil && pe.Received == 0
+
 	if pingOk == pingFail {
-		logExpectedFailure()
-		if err != nil {
-			pe.Msg = err.Error()
-		} else {
-			// sent != received but not a complete failure
-			pe.Msg = "unexpected ping result"
+		if cmdErr != nil {
+			return cmdErr.Error()
 		}
 
-		return pe
+		// sent != received but not a complete failure
+		return "unexpected ping result"
 	}
 
 	if expected.Reachable && !pingOk {
-		logExpectedFailure()
-		pe.Msg = "should be reachable but ping failed"
+		return "should be reachable but ping failed"
+	}
 
-		return pe
+	if expected.Reachable && pe.Duplicates > 0 {
+		if !virtualSwitches {
+			return "should be reachable but ping got duplicate replies"
+		}
+		slog.Warn("Ping got duplicate replies on virtual switches, not failing", "from", pe.Source, "to", pe.Destination,
+			"sent", pe.Sent, "rcvd", pe.Received, "duplicates", pe.Duplicates, "dupSeqs", pe.DupSeqs, "stdout", pe.CmdOutput)
 	}
 
 	if !expected.Reachable && !pingFail {
-		pe.Msg = "should not be reachable but ping succeeded"
-
-		return pe
+		return "should not be reachable but ping succeeded"
 	}
 
-	return nil
+	return ""
 }
 
 // iperf3SpeedRetries is the number of additional attempts for iperf3 tests that fail due to low speed.
