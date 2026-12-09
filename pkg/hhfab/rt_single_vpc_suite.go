@@ -1443,19 +1443,63 @@ func dhcpStaticLeaseTest(ctx context.Context, testCtx *VPCPeeringTestCtx, matrix
 		return false, nil, fmt.Errorf("subnet %s is not IPv4", subnet.Subnet) //nolint:err113
 	}
 	baseInt := binary.BigEndian.Uint32(baseIP)
+	ones, bits := subnetCIDR.Mask.Size()
+	lastUsable := uint32(1)<<(bits-ones) - 2
 
-	// Hardcoded test values derived from subnet base:
+	// IPs the test must not hand to the test server: the gateway, other
+	// servers' static assignments and leases held by other MACs. A server that
+	// got a static IP in an earlier run keeps it as a normal lease after the
+	// revert, and the DHCP server ignores a static IP leased to another MAC.
+	taken := map[string]bool{}
+	gateway := subnet.Gateway
+	if gateway == "" {
+		gateway = uint32ToIP(baseInt + 1).String()
+	}
+	taken[gateway] = true
+	for mac, static := range subnet.DHCP.Static {
+		if mac != serverMAC {
+			taken[static.IP] = true
+		}
+	}
+	dhcpSubnetName := fmt.Sprintf("%s--%s", serverInfo.VPCName, serverInfo.SubnetName)
+	dhcpSubnet := &dhcpapi.DHCPSubnet{}
+	if err := testCtx.kube.Get(ctx, kclient.ObjectKey{Namespace: kmetav1.NamespaceDefault, Name: dhcpSubnetName}, dhcpSubnet); kclient.IgnoreNotFound(err) != nil {
+		return false, nil, fmt.Errorf("getting DHCPSubnet %s: %w", dhcpSubnetName, err)
+	}
+	for mac, alloc := range dhcpSubnet.Status.Allocated {
+		if mac != serverMAC {
+			taken[alloc.IP] = true
+		}
+	}
+
+	// Test values derived from subnet base:
 	// - Dynamic range: base+10 to base+50
-	// - Static IP in range: base+20
-	// - Static IP outside range: base+100
-	rangeStart := make(net.IP, 4)
-	binary.BigEndian.PutUint32(rangeStart, baseInt+10)
-	rangeEnd := make(net.IP, 4)
-	binary.BigEndian.PutUint32(rangeEnd, baseInt+50)
-	staticIPInRange := make(net.IP, 4)
-	binary.BigEndian.PutUint32(staticIPInRange, baseInt+20)
-	staticIPOutsideRange := make(net.IP, 4)
-	binary.BigEndian.PutUint32(staticIPOutsideRange, baseInt+100)
+	// - Static IP in range: first free from base+20
+	// - Static IP outside range: first free from base+100
+	pickFree := func(preferred, lo, hi uint32) (net.IP, error) {
+		for off := preferred; off <= hi; off++ {
+			if ip := uint32ToIP(baseInt + off); !taken[ip.String()] {
+				return ip, nil
+			}
+		}
+		for off := lo; off < preferred && off <= hi; off++ {
+			if ip := uint32ToIP(baseInt + off); !taken[ip.String()] {
+				return ip, nil
+			}
+		}
+
+		return nil, fmt.Errorf("no free IP in subnet %s between offsets %d and %d", subnet.Subnet, lo, hi) //nolint:err113
+	}
+	rangeStart := uint32ToIP(baseInt + 10)
+	rangeEnd := uint32ToIP(baseInt + 50)
+	staticIPInRange, err := pickFree(20, 10, 50)
+	if err != nil {
+		return false, nil, err
+	}
+	staticIPOutsideRange, err := pickFree(100, 51, lastUsable)
+	if err != nil {
+		return false, nil, err
+	}
 
 	// 3. Force a hardcoded DHCP config
 	subnet.DHCP = vpcapi.VPCDHCP{
@@ -1541,6 +1585,13 @@ func dhcpStaticLeaseTest(ctx context.Context, testCtx *VPCPeeringTestCtx, matrix
 	slog.Info("DHCP static lease test completed successfully", "server", testServer.Name)
 
 	return false, reverts, nil
+}
+
+func uint32ToIP(v uint32) net.IP {
+	ip := make(net.IP, 4)
+	binary.BigEndian.PutUint32(ip, v)
+
+	return ip
 }
 
 // Test RoCE functionality and DSCP traffic marking by enabling RoCE on a leaf switch
