@@ -4129,46 +4129,83 @@ func checkUDPPort(ctx context.Context, opts TestConnectivityOpts, slots *semapho
 		return ie
 	}
 
+	slog.Debug("UDP port probe result", "from", from, "to", target, "expected", expected.Reachable,
+		"packets", report.End.Sum.Packets, "lost", report.End.Sum.LostPackets, "lostPercent", report.End.Sum.LostPercent,
+		"sentBytes", report.End.SumSent.Bytes, "rcvdBytes", report.End.SumReceived.Bytes,
+		"err", err, "reportErr", report.Error, "stderr", stderr)
+
+	ie.ClientMsg = udpProbeVerdict(ie, report, expected, opts.virtualSwitches)
+	if ie.ClientMsg == "" {
+		return nil
+	}
+
+	return ie
+}
+
+// udpProbeVerdict returns why the client's iperf3 -u report fails the
+// expectation, or "" when it passes. ie only names the probe in the logs.
+// Duplicates fail the probe, except on virtual switches, where they are logged
+// as a warning (see TestConnectivityOpts.virtualSwitches).
+func udpProbeVerdict(ie *IperfError, report *iperf3Report, expected Reachability, virtualSwitches bool) string {
 	reportErr := report.Error
 	packets := report.End.Sum.Packets
-	lost := report.End.Sum.LostPackets
 	lostPercent := report.End.Sum.LostPercent
 	delivered := reportErr == "" && packets > 0 && lostPercent < udpAllowLossThreshold
 	blocked := reportErr != "" || packets == 0 || lostPercent >= udpDenyLossThreshold
 
-	slog.Debug("UDP port probe result", "from", from, "to", target, "expected", expected.Reachable,
-		"delivered", delivered, "blocked", blocked, "packets", packets, "lost", lost, "lostPercent", lostPercent,
-		"err", err, "reportErr", reportErr, "stderr", stderr)
+	// Checked before either verdict: duplicates inflate iperf3's loss counters,
+	// so a duplicated stream can otherwise read as blocked or as not delivered.
+	if sentBytes, rcvdBytes, duplicated := udpReportDuplicated(report); duplicated {
+		if !virtualSwitches {
+			return fmt.Sprintf("the server received duplicates: %d bytes received for %d sent", rcvdBytes, sentBytes)
+		}
+		slog.Warn("UDP probe server received duplicates on virtual switches, not failing", "from", ie.Source, "to", ie.Destination,
+			"sentBytes", sentBytes, "rcvdBytes", rcvdBytes)
+		// The server received datagrams, so the loss counters don't decide.
+		if !expected.Reachable {
+			return fmt.Sprintf("should not be reachable but UDP datagrams were delivered (server received %d bytes, with duplicates)", rcvdBytes)
+		}
+
+		return ""
+	}
 
 	if expected.Reachable {
 		if !delivered {
 			if reportErr != "" {
-				ie.ClientMsg = fmt.Sprintf("should be reachable but UDP probe reported error: %s", reportErr)
-			} else {
-				ie.ClientMsg = fmt.Sprintf("should be reachable but UDP datagrams not delivered (packets %d, loss %.1f%%)", packets, lostPercent)
+				return fmt.Sprintf("should be reachable but UDP probe reported error: %s", reportErr)
 			}
 
-			return ie
+			return fmt.Sprintf("should be reachable but UDP datagrams not delivered (packets %d, loss %.1f%%)", packets, lostPercent)
 		}
 
-		return nil
+		return ""
 	}
 
 	// expected == deny. Loss between the two thresholds is neither delivered nor
 	// blocked, so don't claim delivery on what may just be a lossy path.
 	if !blocked {
 		if delivered {
-			ie.ClientMsg = fmt.Sprintf("should not be reachable but UDP datagrams were delivered (packets %d, loss %.1f%% < %.0f%%)",
+			return fmt.Sprintf("should not be reachable but UDP datagrams were delivered (packets %d, loss %.1f%% < %.0f%%)",
 				packets, lostPercent, udpAllowLossThreshold)
-		} else {
-			ie.ClientMsg = fmt.Sprintf("should not be reachable but UDP traffic was not blocked; inconclusive: loss %.1f%% is between the %.0f%%/%.0f%% delivered/blocked thresholds (packets %d)",
-				lostPercent, udpAllowLossThreshold, udpDenyLossThreshold, packets)
 		}
 
-		return ie
+		return fmt.Sprintf("should not be reachable but UDP traffic was not blocked; inconclusive: loss %.1f%% is between the %.0f%%/%.0f%% delivered/blocked thresholds (packets %d)",
+			lostPercent, udpAllowLossThreshold, udpDenyLossThreshold, packets)
 	}
 
-	return nil
+	return ""
+}
+
+// udpReportDuplicated compares the bytes the client sent with the bytes the
+// server received, both from the client's iperf3 -u report. Duplicates are the
+// only way UDP delivers more than was sent; reordering does not change the
+// total. The stream's udp.out_of_order can't be used: the client reports its
+// own, which is always 0.
+func udpReportDuplicated(report *iperf3Report) (int64, int64, bool) {
+	sent := report.End.SumSent.Bytes
+	rcvd := report.End.SumReceived.Bytes
+
+	return sent, rcvd, rcvd > sent
 }
 
 func checkCurl(ctx context.Context, opts TestConnectivityOpts, slots *semaphore.Weighted, from string, fromSSH *sshutil.Config, toIP string, expected Reachability) *CurlError {
@@ -4257,8 +4294,8 @@ type iperf3ReportEnd struct {
 	SumReceived             iperf3ReportSum `json:"sum_received"`
 	SumSentBidirReverse     iperf3ReportSum `json:"sum_sent_bidir_reverse"`
 	SumReceivedBidirReverse iperf3ReportSum `json:"sum_received_bidir_reverse"`
-	// Sum holds the UDP client summary (iperf3 -u reports it here rather than
-	// in sum_sent/sum_received). Carries the datagram/loss counters.
+	// Sum holds the UDP client summary with the datagram/loss counters; for
+	// iperf3 -u, sum_sent and sum_received carry the bytes each side saw.
 	Sum iperf3ReportSum `json:"sum"`
 }
 

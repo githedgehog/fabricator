@@ -6,6 +6,7 @@ package hhfab
 import (
 	"fmt"
 	"net/netip"
+	"os"
 	"slices"
 	"testing"
 	"time"
@@ -477,6 +478,76 @@ func TestPingVerdict(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			require.Equal(t, test.expected, pingVerdict(&test.pe, nil, Reachability{Reachable: test.reachable}, test.virtualSwitches))
+		})
+	}
+}
+
+func TestUDPReportDuplicated(t *testing.T) {
+	// Real client report of the UDP probe command against a VLAB path that
+	// delivered every datagram twice (iperf 3.21).
+	data, err := os.ReadFile("testdata/iperf3-udp-client-duplicated.json")
+	require.NoError(t, err)
+
+	report, err := parseIPerf3Report(data)
+	require.NoError(t, err)
+
+	sent, rcvd, duplicated := udpReportDuplicated(report)
+	require.True(t, duplicated)
+	require.Equal(t, int64(376000), sent)
+	require.Equal(t, int64(752000), rcvd)
+
+	// Derived from the report above: every datagram received once, then some lost.
+	for _, test := range []struct {
+		name string
+		rcvd int64
+	}{
+		{name: "clean", rcvd: 376000},
+		{name: "lossy", rcvd: 300000},
+		{name: "nothing received", rcvd: 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			clean := *report
+			clean.End.SumReceived.Bytes = test.rcvd
+			_, _, duplicated := udpReportDuplicated(&clean)
+			require.False(t, duplicated)
+		})
+	}
+}
+
+func TestUDPProbeVerdict(t *testing.T) {
+	// Real client report of a UDP probe whose every datagram arrived twice, see TestUDPReportDuplicated.
+	data, err := os.ReadFile("testdata/iperf3-udp-client-duplicated.json")
+	require.NoError(t, err)
+	duplicated, err := parseIPerf3Report(data)
+	require.NoError(t, err)
+
+	// Derived from the report above: every datagram received once.
+	clean := *duplicated
+	clean.End.SumReceived.Bytes = clean.End.SumSent.Bytes
+	clean.End.Sum.LostPackets = 0
+	clean.End.Sum.LostPercent = 0
+
+	const dupMsg = "the server received duplicates: 752000 bytes received for 376000 sent"
+	for _, test := range []struct {
+		name            string
+		report          *iperf3Report
+		reachable       bool
+		virtualSwitches bool
+		expected        string
+	}{
+		{name: "duplicated on hardware", report: duplicated, reachable: true, expected: dupMsg},
+		{name: "duplicated on virtual switches", report: duplicated, reachable: true, virtualSwitches: true},
+		{name: "clean on hardware", report: &clean, reachable: true},
+		{name: "clean on virtual switches", report: &clean, reachable: true, virtualSwitches: true},
+		{name: "duplicated but denied on hardware", report: duplicated, expected: dupMsg},
+		{
+			name: "duplicated but denied on virtual switches", report: duplicated, virtualSwitches: true,
+			expected: "should not be reachable but UDP datagrams were delivered (server received 752000 bytes, with duplicates)",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ie := &IperfError{Source: "server-01", Destination: "10.0.3.2:5201"}
+			require.Equal(t, test.expected, udpProbeVerdict(ie, test.report, Reachability{Reachable: test.reachable}, test.virtualSwitches))
 		})
 	}
 }
