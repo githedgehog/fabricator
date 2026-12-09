@@ -81,6 +81,7 @@ jobs:
       gateway: ${{ inputs.gateway != 'none' }}
       gatewaydriver: ${{ inputs.gateway != 'none' && inputs.gateway || '' }}
       includeonie: false
+      nos: cmls
       buildmode: ${{ inputs.buildmode }}
       vpcmode: ${{ inputs.vpcmode }}
       hybrid: ${{ inputs.hybrid }}
