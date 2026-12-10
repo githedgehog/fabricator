@@ -46,7 +46,7 @@ require (
 	golang.org/x/crypto v0.60.0
 	golang.org/x/mod v0.43.0
 	golang.org/x/sync v0.25.0
-	golang.org/x/sys v0.50.0
+	golang.org/x/sys v0.51.0
 	golang.org/x/term v0.48.0
 	k8s.io/api v0.37.3
 	k8s.io/apiextensions-apiserver v0.37.3
