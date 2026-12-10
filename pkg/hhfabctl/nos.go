@@ -45,7 +45,12 @@ func NOSVersions(ctx context.Context) error {
 		return fmt.Errorf("creating k8s client: %w", err)
 	}
 
-	bootCfg, err := getNOSBootConfig(ctx, kube)
+	bootCfg, registry, err := getNOSBootConfig(ctx, kube)
+	if err != nil {
+		return err
+	}
+
+	client, err := newRegistryClient(ctx, kube, registry, comp.RegistryUserReader, comp.RegistryUserReaderSecret)
 	if err != nil {
 		return err
 	}
@@ -58,7 +63,7 @@ func NOSVersions(ctx context.Context) error {
 	for _, nosType := range slices.Sorted(maps.Keys(bootCfg.NOSVersions)) {
 		version := bootCfg.NOSVersions[nosType]
 
-		repo, err := newRegistryRepo(ctx, kube, bootCfg.NOSRepos[nosType], comp.RegistryUserReader, comp.RegistryUserReaderSecret)
+		repo, err := newRegistryRepo(bootCfg.NOSRepos[nosType], client)
 		if err != nil {
 			return err
 		}
@@ -114,7 +119,7 @@ func NOSUpload(ctx context.Context, opts NOSUploadOpts) error {
 		return fmt.Errorf("creating k8s client: %w", err)
 	}
 
-	bootCfg, err := getNOSBootConfig(ctx, kube)
+	bootCfg, registry, err := getNOSBootConfig(ctx, kube)
 	if err != nil {
 		return err
 	}
@@ -129,7 +134,12 @@ func NOSUpload(ctx context.Context, opts NOSUploadOpts) error {
 		return fmt.Errorf("NOS %q isn't used by the fabric, expected one of: %s", nosType, strings.Join(types, ", ")) //nolint:err113
 	}
 
-	repo, err := newRegistryRepo(ctx, kube, ref, comp.RegistryUserWriter, comp.RegistryUserWriterSecret)
+	client, err := newRegistryClient(ctx, kube, registry, comp.RegistryUserWriter, comp.RegistryUserWriterSecret)
+	if err != nil {
+		return err
+	}
+
+	repo, err := newRegistryRepo(ref, client)
 	if err != nil {
 		return err
 	}
@@ -159,26 +169,33 @@ func NOSUpload(ctx context.Context, opts NOSUploadOpts) error {
 }
 
 // getNOSBootConfig returns the NOS repos and versions the boot server uses, from the versions calculated by the running
-// controller and not by this binary
-func getNOSBootConfig(ctx context.Context, kube kclient.Client) (*boot.ServerConfig, error) {
+// controller and not by this binary, and the registry they're in
+func getNOSBootConfig(ctx context.Context, kube kclient.Client) (*boot.ServerConfig, string, error) {
 	f := &fabapi.Fabricator{}
 	if err := kube.Get(ctx, kclient.ObjectKey{Name: comp.FabName, Namespace: comp.FabNamespace}, f); err != nil {
-		return nil, fmt.Errorf("getting fabricator: %w", err)
+		return nil, "", fmt.Errorf("getting fabricator: %w", err)
 	}
 
 	if len(f.Status.Versions.Fabric.NOS) == 0 {
-		return nil, errors.New("fabricator status has no NOS versions yet") //nolint:err113
+		return nil, "", errors.New("fabricator status has no NOS versions yet") //nolint:err113
 	}
 
 	bootCfg, err := fabric.GetFabricBootConfig(*f)
 	if err != nil {
-		return nil, fmt.Errorf("getting boot config: %w", err)
+		return nil, "", fmt.Errorf("getting boot config: %w", err)
 	}
 
-	return bootCfg, nil
+	registry, err := comp.RegistryURL(*f)
+	if err != nil {
+		return nil, "", fmt.Errorf("getting registry URL: %w", err)
+	}
+
+	return bootCfg, registry, nil
 }
 
-func newRegistryRepo(ctx context.Context, kube kclient.Client, ref, user, secretName string) (*remote.Repository, error) {
+// newRegistryClient authenticates as the user with credentials from its secret and trusts the fab CA, so it works off
+// the control node as well
+func newRegistryClient(ctx context.Context, kube kclient.Client, registry, user, secretName string) (*auth.Client, error) {
 	secret := &coreapi.Secret{}
 	if err := kube.Get(ctx, kclient.ObjectKey{Name: secretName, Namespace: comp.FabNamespace}, secret); err != nil {
 		return nil, fmt.Errorf("getting registry user secret: %w", err)
@@ -199,25 +216,28 @@ func newRegistryRepo(ctx context.Context, kube kclient.Client, ref, user, secret
 		return nil, errors.New("no fab CA certificates found") //nolint:err113
 	}
 
-	repo, err := remote.NewRepository(ref)
-	if err != nil {
-		return nil, fmt.Errorf("creating registry repo %s: %w", ref, err)
-	}
-
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.TLSClientConfig = &tls.Config{
 		MinVersion: tls.VersionTLS12,
 		RootCAs:    rootCAs,
 	}
 
-	repo.Client = &auth.Client{
+	return &auth.Client{
 		Client: &http.Client{Transport: retry.NewTransport(transport)},
 		Cache:  auth.NewCache(),
-		Credential: auth.StaticCredential(repo.Reference.Registry, auth.Credential{
+		Credential: auth.StaticCredential(registry, auth.Credential{
 			Username: user,
 			Password: string(password),
 		}),
+	}, nil
+}
+
+func newRegistryRepo(ref string, client *auth.Client) (*remote.Repository, error) {
+	repo, err := remote.NewRepository(ref)
+	if err != nil {
+		return nil, fmt.Errorf("creating registry repo %s: %w", ref, err)
 	}
+	repo.Client = client
 
 	return repo, nil
 }

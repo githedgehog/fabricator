@@ -50,7 +50,7 @@ func TestGetNOSBootConfig(t *testing.T) {
 
 	kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(f).Build()
 
-	_, err := getNOSBootConfig(t.Context(), kube)
+	_, _, err := getNOSBootConfig(t.Context(), kube)
 	require.ErrorContains(t, err, "no NOS versions yet")
 
 	// the version from the status is used as is, even if it's not what this binary would calculate
@@ -60,8 +60,9 @@ func TestGetNOSBootConfig(t *testing.T) {
 	}
 	kube = fake.NewClientBuilder().WithScheme(scheme).WithObjects(f).Build()
 
-	bootCfg, err := getNOSBootConfig(t.Context(), kube)
+	bootCfg, registry, err := getNOSBootConfig(t.Context(), kube)
 	require.NoError(t, err)
+	require.Equal(t, "172.30.0.1:31000", registry)
 	require.Equal(t, map[fmeta.NOSType]string{fmeta.NOSTypeCumulusMlx: "v5.0.0-custom"}, bootCfg.NOSVersions) //nolint:exhaustive
 	require.Equal(t, "172.30.0.1:31000/githedgehog/cumulus-private/cumulus-mlx", bootCfg.NOSRepos[fmeta.NOSTypeCumulusMlx])
 }
