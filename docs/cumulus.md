@@ -38,7 +38,9 @@ hhfab vlab gen --sp=cumulus-vx --eslag-leaf-groups=2 --orphan-leafs-count=1
 hhfab vlab up
 ```
 
-To use a local Cumulus VX image instead of downloading it, pass it to `hhfab vlab up --cumulus-vx-image=<qcow2>`.
+To use a local Cumulus VX image instead of downloading it, pass it to `hhfab vlab up --cumulus-vx-image=<qcow2>`. It's
+only used for switch VMs that don't exist yet, so add `--recreate` to apply it to an existing VLAB (it starts over from
+scratch).
 
 And now we can use usual tools to setup VPCs, peerings and test connectivity:
 
