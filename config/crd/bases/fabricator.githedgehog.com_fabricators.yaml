@@ -359,6 +359,10 @@ spec:
                               type: integer
                           type: object
                         type: array
+                      userProvidedNOS:
+                        description: UserProvidedNOS keeps NOS images out of the installer,
+                          they're uploaded to the control node by the user instead
+                        type: boolean
                       vpcIRBVLANs:
                         items:
                           properties:

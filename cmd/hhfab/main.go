@@ -54,6 +54,7 @@ const (
 	FlagNameTLSSAN                = "tls-san"
 	FlagNameDev                   = "dev"
 	FlagExcludeNOSInstallers      = "exclude-nos-installers"
+	FlagUserProvidedNOS           = "user-provided-nos"
 	FlagIncludeBCM                = "include-bcm"
 	FlagIncludeONIE               = "include-onie"
 	FlagIncludeCLSP               = "include-clsp"
@@ -836,6 +837,12 @@ func Run(ctx context.Context) error {
 					},
 					&cli.BoolFlag{
 						Category: FlagCatGenConfig,
+						Name:     FlagUserProvidedNOS,
+						Usage:    "don't include NOS images into the installer, upload them on the control node with kubectl hhfab nos upload instead",
+						EnvVars:  []string{"HHFAB_USER_PROVIDED_NOS"},
+					},
+					&cli.BoolFlag{
+						Category: FlagCatGenConfig,
 						Name:     FlagIncludeONIE,
 						Hidden:   !preview,
 						Usage:    "[PREVIEW] include tested ONIE updaters for supported switches in the build",
@@ -946,6 +953,7 @@ func Run(ctx context.Context) error {
 						DefaultAuthorizedKeys: c.StringSlice(FlagNameDefaultAuthorizedKeys),
 						Dev:                   c.Bool(FlagNameDev),
 						ExcludeNOSInstallers:  c.Bool(FlagExcludeNOSInstallers),
+						UserProvidedNOS:       c.Bool(FlagUserProvidedNOS),
 						IncludeONIE:           c.Bool(FlagIncludeONIE),
 						IncludeBCM:            c.Bool(FlagIncludeBCM),
 						IncludeCLSP:           c.Bool(FlagIncludeCLSP),

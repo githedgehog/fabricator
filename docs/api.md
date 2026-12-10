@@ -406,6 +406,7 @@ _Appears in:_
 | `defaultSwitchUsers` _object (keys:string, values:[SwitchUser](#switchuser))_ |  |  |  |
 | `defaultAlloyConfig` _AlloyConfig_ | Deprecated: ignored, kept so configs exported by 26.05 can be imported |  |  |
 | `excludeNOSInstallers` _boolean_ |  |  |  |
+| `userProvidedNOS` _boolean_ | UserProvidedNOS keeps NOS images out of the installer, they're uploaded to the control node by the user instead |  |  |
 | `includeONIE` _boolean_ |  |  |  |
 | `includeBCM` _boolean_ |  |  |  |
 | `includeCLSP` _boolean_ |  |  |  |
