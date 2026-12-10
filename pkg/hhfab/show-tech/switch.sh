@@ -21,16 +21,17 @@ PART_IDX=0
 # ---------------------------
 # Cumulus has no sonic-cli or bgp container. NVUE state comes from nv, FRR state
 # from vtysh, which needs root, so it runs through passwordless sudo (enabled by
-# the agent on Cumulus). Sections SONiC collects that have no Cumulus
-# counterpart (QoS/PFC counters, err-disable timeline, Broadcom SDK) are left
-# out.
+# the agent on Cumulus). The err-disable timeline SONiC collects has no Cumulus
+# counterpart and is left out. The hardware state comes from the Spectrum SDK's
+# dump scripts in /usr/bin instead of bcmcmd, and from switchd's own view of it;
+# Cumulus VX has no SDK scripts, so they are skipped there.
 #
 # hhfab gives a switch 10 minutes in total, including the log download, so the
-# nv and vtysh commands share a 6-minute budget. The first nv or vtysh command
-# that times out skips the rest of its kind, so a hung nvued doesn't use up the
-# budget the FRR state needs, or the other way round. The kernel, log and agent
-# sections run after it and must all finish by 8 minutes, leaving 2 for the
-# download. Commands past either deadline are skipped.
+# nv, vtysh and SDK commands share a 6-minute budget. The first nv, vtysh or
+# SDK command that times out skips the rest of its kind, so a hung nvued doesn't
+# use up the budget the FRR state needs, or the other way round. The kernel,
+# log and agent sections run after it and must all finish by 8 minutes, leaving
+# 2 for the download. Commands past either deadline are skipped.
 if ! command -v sonic-cli >/dev/null 2>&1 && command -v nv >/dev/null 2>&1; then
     CL_DEADLINE=$((SECONDS + 360))
     CL_END=$((SECONDS + 480))
@@ -44,6 +45,7 @@ if ! command -v sonic-cli >/dev/null 2>&1 && command -v nv >/dev/null 2>&1; then
         case "$2" in
             "nv "*) kind=nv ;;
             "sudo -n vtysh "*) kind=vtysh ;;
+            *"sudo -n python3 /usr/bin/sx_api_"*) kind=sdk ;;
         esac
         if [ -n "$kind" ] && [[ " $CL_HUNG " == *" $kind "* ]]; then
             echo "Skipped: an earlier $kind command timed out"
@@ -76,6 +78,26 @@ if ! command -v sonic-cli >/dev/null 2>&1 && command -v nv >/dev/null 2>&1; then
 
     vtysh_cmd() {
         cl_cmd "$1" "sudo -n vtysh -c '$2'"
+    }
+
+    # sx_cmd [-y] SCRIPT [ARGS]: run one of the Spectrum SDK's dump scripts, if
+    # the switch has it. They call themselves examples; the ones used here only
+    # read with the arguments given. Others in /usr/bin change SDK state while
+    # dumping (log levels, telemetry or tunnel init, counter clears) and are
+    # left out. -y answers the one confirmation prompt a script asks.
+    sx_cmd() {
+        local yes=""
+        if [ "$1" = "-y" ]; then
+            yes="echo y | "
+            shift
+        fi
+        local cmd="${yes}sudo -n python3 /usr/bin/$*"
+        if [ ! -e "/usr/bin/$1" ]; then
+            echo -e "\n=== [Hardware] Executing: $cmd ==="
+            echo "Skipped: /usr/bin/$1 not found"
+            return
+        fi
+        cl_cmd "Hardware" "$cmd"
     }
 
     {
@@ -126,6 +148,50 @@ if ! command -v sonic-cli >/dev/null 2>&1 && command -v nv >/dev/null 2>&1; then
         vtysh_cmd "Routes" "show ip route vrf all"
         vtysh_cmd "Routes" "show bgp vrf all ipv4 unicast"
 
+        # What the ASIC forwards with, as on SONiC. The FDB dump's VID column
+        # is the hardware FID; switchd's VLAN table maps VLANs to FIDs (vfid).
+        cl_cmd "Hardware" "cat /cumulus/switchd/run/vlan/resource"
+        sx_cmd sx_api_fdb_dump.py
+        sx_cmd sx_api_bridge_dump.py
+        sx_cmd sx_api_vlan_dump.py
+        sx_cmd sx_api_vlan_qinq_dump.py
+        sx_cmd sx_api_ports_vlan_dump.py
+        sx_cmd sx_api_lag_dump.py
+        sx_cmd sx_api_tunnel_vxlan_map_dump.py
+        sx_cmd sx_api_tunnel_vxlan_attr_dump.py
+        sx_cmd sx_api_tunnel_vxlan_cos_dump.py
+        sx_cmd sx_api_router_virtual_routers_dump_all.py
+        sx_cmd sx_api_router_interface_dump_all.py
+        sx_cmd sx_api_router_neigh_dump.py
+        sx_cmd sx_api_router_uc_routes_dump_all.py
+        sx_cmd sx_api_router_ecmp_dump.py
+        sx_cmd sx_api_flex_acl_dump.py
+
+        # Hardware counters, QoS and buffers, and table usage. Port counters
+        # list only the non-zero ones.
+        sx_cmd -y sx_api_router_interface_counter_dump.py --all
+        sx_cmd sx_api_flow_counter_dump.py
+        sx_cmd sx_api_port_iter_dump.py
+        sx_cmd sx_api_port_counter_dump_all.py -a
+        sx_cmd sx_api_port_ext_counter_dump.py --log_port 0 -a
+        sx_cmd sx_api_cos_dump.py
+        sx_cmd sx_api_cos_sb_dump.py
+        sx_cmd sx_api_cos_sb_pool_list_dump.py
+        sx_cmd sx_api_cos_sb_buff_stat_dump.py --force
+        sx_cmd sx_api_power_capping_dump.py
+        sx_cmd sx_api_resource_manager_dump_all.py
+        cl_cmd "Hardware" "sudo -n cl-resource-query"
+
+        # switchd's settings and its view of the hardware, one line per value,
+        # prefixed with the file it came from. Only run/ and version: ctrl/,
+        # clear/ and config/ hold files whose writes act on the switch.
+        cl_cmd "Hardware" "cat /etc/cumulus/switchd.conf /etc/cumulus/switchd.d/*.conf"
+        cl_cmd "Hardware" "sudo -n grep -r '' /cumulus/switchd/version /cumulus/switchd/run"
+
+        # Transceiver and SerDes diagnostics (not on Spectrum-1). The largest
+        # dump (up to ~13 MB), so it runs last.
+        sx_cmd sx_api_amber_dump.py
+
         cl_cmd "Platform" "nv show platform"
         cl_cmd "Platform" "nv show platform environment"
         cl_cmd "Platform" "nv show platform transceiver"
@@ -149,7 +215,7 @@ if ! command -v sonic-cli >/dev/null 2>&1 && command -v nv >/dev/null 2>&1; then
         cl_tail "Logs" "sudo -n journalctl --no-pager -n 300 -u nvued"
         cl_tail "Logs" "sudo -n journalctl --no-pager -n 300 -u switchd"
         cl_tail "Logs" "sudo -n tail -n 500 /var/log/syslog"
-    } >> "$OUTPUT_FILE" 2>&1
+    } >> "$OUTPUT_FILE" 2>&1 </dev/null
 
     echo "Diagnostics collected to $OUTPUT_FILE"
     exit 0
