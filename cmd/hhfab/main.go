@@ -68,6 +68,7 @@ const (
 	FlagO11yLabels                = "o11y-labels"
 	FlagNameFabricMode            = "fabric-mode"
 	FlagNameKillStale             = "kill-stale"
+	FlagNameCumulusVXImage        = "cumulus-vx-image"
 	FlagNameControlsRestricted    = "controls-restricted"
 	FlagNameServersRestricted     = "servers-restricted"
 	FlagNameReCreate              = "recreate"
@@ -1352,6 +1353,11 @@ func Run(ctx context.Context) error {
 								EnvVars: []string{"HHFAB_KILL_STALE"},
 								Value:   true,
 							},
+							&cli.StringFlag{
+								Name:    FlagNameCumulusVXImage,
+								Usage:   "local Cumulus VX qcow2 image to use for the Cumulus VX switches instead of downloading it",
+								EnvVars: []string{"HHFAB_CUMULUS_VX_IMAGE"},
+							},
 							&cli.BoolFlag{
 								Name:    FlagNameControlsRestricted,
 								Usage:   "restrict control nodes from having access to the host (effectively access to internet)",
@@ -1553,6 +1559,7 @@ func Run(ctx context.Context) error {
 								},
 								VLABRunOpts: hhfab.VLABRunOpts{
 									KillStale:                c.Bool(FlagNameKillStale),
+									CumulusVXImage:           c.String(FlagNameCumulusVXImage),
 									ControlsRestricted:       c.Bool(FlagNameControlsRestricted),
 									ServersRestricted:        c.Bool(FlagNameServersRestricted),
 									BuildMode:                recipe.BuildMode(c.String(FlagNameBuildMode)),

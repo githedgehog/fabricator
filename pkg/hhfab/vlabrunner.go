@@ -106,6 +106,7 @@ var VLABCmds = []string{
 
 type VLABRunOpts struct {
 	KillStale                bool
+	CumulusVXImage           string
 	ControlsRestricted       bool
 	ServersRestricted        bool
 	BuildMode                recipe.BuildMode
@@ -257,6 +258,14 @@ func (c *Config) VLABRun(ctx context.Context, vlab *VLAB, opts VLABRunOpts) erro
 		return err
 	}
 
+	if opts.CumulusVXImage != "" {
+		if stat, err := os.Stat(opts.CumulusVXImage); err != nil {
+			return fmt.Errorf("checking Cumulus VX image: %w", err)
+		} else if !stat.Mode().IsRegular() {
+			return fmt.Errorf("cumulus VX image is not a regular file: %s", opts.CumulusVXImage) //nolint:err113
+		}
+	}
+
 	stale, err := CheckStaleVMs(ctx, false)
 	if err != nil {
 		return fmt.Errorf("checking for stale VMs: %w", err)
@@ -397,7 +406,12 @@ func (c *Config) VLABRun(ctx context.Context, vlab *VLAB, opts VLABRunOpts) erro
 			} else if vm.Type == VMTypeSwitch {
 				resize = true
 
-				if vm.SwitchMode == VMSwitchModeImage {
+				switch {
+				case vm.SwitchMode == VMSwitchModeImage && opts.CumulusVXImage != "":
+					if err := artificer.CopyFile(opts.CumulusVXImage, filepath.Join(vmDir, VLABOSImageFile)); err != nil {
+						return fmt.Errorf("copying Cumulus VX image: %w", err)
+					}
+				case vm.SwitchMode == VMSwitchModeImage:
 					if err := d.FromORAS(ctx, vmDir, vlabcomp.CumulusVXImgRef, vlabcomp.CumulusVXImgVersion(c.Fab), []artificer.ORASFile{
 						{
 							// TODO replace with more generic handling
@@ -407,7 +421,7 @@ func (c *Config) VLABRun(ctx context.Context, vlab *VLAB, opts VLABRunOpts) erro
 					}); err != nil {
 						return fmt.Errorf("copying vm image: %w", err)
 					}
-				} else {
+				default:
 					if err := d.FromORAS(ctx, vmDir, vlabcomp.ONIERef, vlabcomp.ONIEVersion(c.Fab), []artificer.ORASFile{
 						{
 							Name:   "onie-kvm_x86_64.qcow2",

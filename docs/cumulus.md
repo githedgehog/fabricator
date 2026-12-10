@@ -38,6 +38,8 @@ hhfab vlab gen --sp=cumulus-vx --eslag-leaf-groups=2 --orphan-leafs-count=1
 hhfab vlab up
 ```
 
+To use a local Cumulus VX image instead of downloading it, pass it to `hhfab vlab up --cumulus-vx-image=<qcow2>`.
+
 And now we can use usual tools to setup VPCs, peerings and test connectivity:
 
 ```
