@@ -35,6 +35,7 @@ type InitConfigInput struct {
 	DefaultAuthorizedKeys    []string
 	Dev                      bool
 	ExcludeNOSInstallers     bool
+	UserProvidedNOS          bool
 	IncludeONIE              bool
 	IncludeBCM               bool
 	IncludeCLSP              bool

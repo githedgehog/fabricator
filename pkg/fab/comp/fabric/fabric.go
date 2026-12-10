@@ -364,7 +364,8 @@ func Artifacts(cfg fabapi.Fabricator) (comp.OCIArtifacts, error) {
 			return nil, fmt.Errorf("empty NOS type or version") //nolint:err113
 		}
 
-		if !isIncludeNOS(cfg, nosType) {
+		// user-provided NOS images are still served by the boot server once uploaded, see GetFabricBootConfig
+		if !isIncludeNOS(cfg, nosType) || cfg.Spec.Config.Fabric.UserProvidedNOS {
 			continue
 		}
 

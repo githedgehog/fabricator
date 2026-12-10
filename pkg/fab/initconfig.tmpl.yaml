@@ -61,6 +61,7 @@ spec:
       mode: {{ .FabricMode }} # "spine-leaf"
       {{ if .AllowExtraSwitchProfiles }}allowExtraSwitchProfiles: true{{ end }}
       {{ if .ExcludeNOSInstallers }}excludeNOSInstallers: true{{ end }}
+      {{ if .UserProvidedNOS }}userProvidedNOS: true{{ end }}
       {{ if .IncludeONIE }}includeONIE: true{{ end }}
       {{ if .IncludeBCM }}includeBCM: true{{ end }}
       {{ if .IncludeCLSP }}includeCLSP: true{{ end }}

@@ -289,10 +289,12 @@ type FabricConfig struct {
 	DefaultAlloyConfig fmeta.AlloyConfig `json:"defaultAlloyConfig,omitzero"` // TODO: remove after 26.06 release
 
 	ExcludeNOSInstallers bool `json:"excludeNOSInstallers,omitempty"`
-	IncludeONIE          bool `json:"includeONIE,omitempty"`
-	IncludeBCM           bool `json:"includeBCM,omitempty"`
-	IncludeCLSP          bool `json:"includeCLSP,omitempty"`
-	IncludeCumulus       bool `json:"includeCumulus,omitempty"`
+	// UserProvidedNOS keeps NOS images out of the installer, they're uploaded to the control node by the user instead
+	UserProvidedNOS bool `json:"userProvidedNOS,omitempty"`
+	IncludeONIE     bool `json:"includeONIE,omitempty"`
+	IncludeBCM      bool `json:"includeBCM,omitempty"`
+	IncludeCLSP     bool `json:"includeCLSP,omitempty"`
+	IncludeCumulus  bool `json:"includeCumulus,omitempty"`
 
 	AllowExtraSwitchProfiles bool `json:"allowExtraSwitchProfiles,omitempty"`
 
