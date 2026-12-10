@@ -851,6 +851,11 @@ func (f *Fabricator) Validate(ctx context.Context) error {
 		}
 	}
 
+	// without NOS installers there's nothing for the user to provide
+	if f.Spec.Config.Fabric.UserProvidedNOS && f.Spec.Config.Fabric.ExcludeNOSInstallers {
+		return fmt.Errorf("user-provided NOS can't be used with excluded NOS installers") //nolint:err113
+	}
+
 	fm := f.Spec.Config.Fabric.Mode
 	if !slices.Contains(fmeta.FabricModes, fm) {
 		return fmt.Errorf("invalid fabric mode %q", fm) //nolint:err113

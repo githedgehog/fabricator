@@ -32,6 +32,15 @@ func TestInitConfig(t *testing.T) {
 			validErr: true,
 		},
 		{
+			name: "user-provided-nos-without-installers",
+			in: fab.InitConfigInput{
+				Dev:                  true,
+				UserProvidedNOS:      true,
+				ExcludeNOSInstallers: true,
+			},
+			validErr: true,
+		},
+		{
 			name: "dev",
 			in: fab.InitConfigInput{
 				Dev: true,
