@@ -223,6 +223,58 @@ func main() {
 				},
 			},
 			{
+				Name:  "nos",
+				Usage: "NOS image helpers",
+				Flags: []cli.Flag{
+					verboseFlag,
+				},
+				Subcommands: []*cli.Command{
+					{
+						Name:  "versions",
+						Usage: "Show NOS versions used by the fabric and whether they're uploaded",
+						Flags: []cli.Flag{
+							verboseFlag,
+						},
+						Before: func(_ *cli.Context) error {
+							return setupLogger(verbose)
+						},
+						Action: func(_ *cli.Context) error {
+							if err := hhfabctl.NOSVersions(ctx); err != nil {
+								return fmt.Errorf("showing NOS versions: %w", err)
+							}
+
+							return nil
+						},
+					},
+					{
+						Name:      "upload",
+						Usage:     "Upload NOS image to the control node, already uploaded versions can't be replaced",
+						ArgsUsage: "<nos> <version> <file>",
+						Flags: []cli.Flag{
+							verboseFlag,
+						},
+						Before: func(_ *cli.Context) error {
+							return setupLogger(verbose)
+						},
+						Action: func(cCtx *cli.Context) error {
+							if cCtx.NArg() != 3 {
+								return cli.Exit("NOS, version and file expected", 1)
+							}
+
+							if err := hhfabctl.NOSUpload(ctx, hhfabctl.NOSUploadOpts{
+								Type:    cCtx.Args().Get(0),
+								Version: cCtx.Args().Get(1),
+								File:    cCtx.Args().Get(2),
+							}); err != nil {
+								return fmt.Errorf("uploading NOS: %w", err)
+							}
+
+							return nil
+						},
+					},
+				},
+			},
+			{
 				Name:  "release",
 				Usage: "release helpers",
 				Flags: []cli.Flag{
