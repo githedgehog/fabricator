@@ -408,8 +408,13 @@ func (c *Config) VLABRun(ctx context.Context, vlab *VLAB, opts VLABRunOpts) erro
 
 				switch {
 				case vm.SwitchMode == VMSwitchModeImage && opts.CumulusVXImage != "":
-					if err := artificer.CopyFile(opts.CumulusVXImage, filepath.Join(vmDir, VLABOSImageFile)); err != nil {
+					// the next run would reuse a partially copied image, so it's only put in place once complete
+					target := filepath.Join(vmDir, VLABOSImageFile)
+					if err := artificer.CopyFile(opts.CumulusVXImage, target+".tmp"); err != nil {
 						return fmt.Errorf("copying Cumulus VX image: %w", err)
+					}
+					if err := os.Rename(target+".tmp", target); err != nil {
+						return fmt.Errorf("moving Cumulus VX image: %w", err)
 					}
 				case vm.SwitchMode == VMSwitchModeImage:
 					if err := d.FromORAS(ctx, vmDir, vlabcomp.CumulusVXImgRef, vlabcomp.CumulusVXImgVersion(c.Fab), []artificer.ORASFile{
