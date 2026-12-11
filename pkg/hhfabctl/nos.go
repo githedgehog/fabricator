@@ -124,14 +124,9 @@ func NOSUpload(ctx context.Context, opts NOSUploadOpts) error {
 		return err
 	}
 
-	ref, ok := bootCfg.NOSRepos[nosType]
-	if !ok {
-		types := []string{}
-		for _, t := range slices.Sorted(maps.Keys(bootCfg.NOSRepos)) {
-			types = append(types, string(t))
-		}
-
-		return fmt.Errorf("NOS %q isn't used by the fabric, expected one of: %s", nosType, strings.Join(types, ", ")) //nolint:err113
+	ref, err := getNOSRepo(bootCfg, nosType)
+	if err != nil {
+		return err
 	}
 
 	client, err := newRegistryClient(ctx, kube, registry, comp.RegistryUserWriter, comp.RegistryUserWriterSecret)
@@ -166,6 +161,79 @@ func NOSUpload(ctx context.Context, opts NOSUploadOpts) error {
 	slog.Info("Uploaded NOS", "nos", nosType, "version", opts.Version)
 
 	return nil
+}
+
+type NOSDeleteOpts struct {
+	Type    string
+	Version string
+}
+
+// NOSDelete deletes a NOS image from the control node registry, the boot server keeps its cached copy if it already has
+// one
+func NOSDelete(ctx context.Context, opts NOSDeleteOpts) error {
+	nosType := fmeta.NOSType(opts.Type)
+	if opts.Version == "" {
+		return errors.New("version is required") //nolint:err113
+	}
+
+	kube, err := kubeutil.NewClient(ctx, "", fabapi.AddToScheme, coreapi.AddToScheme)
+	if err != nil {
+		return fmt.Errorf("creating k8s client: %w", err)
+	}
+
+	bootCfg, registry, err := getNOSBootConfig(ctx, kube)
+	if err != nil {
+		return err
+	}
+
+	ref, err := getNOSRepo(bootCfg, nosType)
+	if err != nil {
+		return err
+	}
+
+	client, err := newRegistryClient(ctx, kube, registry, comp.RegistryUserWriter, comp.RegistryUserWriterSecret)
+	if err != nil {
+		return err
+	}
+
+	repo, err := newRegistryRepo(ref, client)
+	if err != nil {
+		return err
+	}
+
+	desc, err := repo.Resolve(ctx, opts.Version)
+	if errors.Is(err, errdef.ErrNotFound) {
+		return fmt.Errorf("NOS %s %s isn't uploaded", nosType, opts.Version) //nolint:err113
+	} else if err != nil {
+		return fmt.Errorf("resolving NOS %s %s: %w", nosType, opts.Version, err)
+	}
+
+	if opts.Version == bootCfg.NOSVersions[nosType] {
+		slog.Warn("Deleting the NOS version the fabric uses, the boot server keeps its copy if it's already cached",
+			"nos", nosType, "version", opts.Version)
+	}
+
+	if err := repo.Delete(ctx, desc); err != nil {
+		return fmt.Errorf("deleting NOS %s %s: %w", nosType, opts.Version, err)
+	}
+
+	slog.Info("Deleted NOS", "nos", nosType, "version", opts.Version)
+
+	return nil
+}
+
+func getNOSRepo(bootCfg *boot.ServerConfig, nosType fmeta.NOSType) (string, error) {
+	ref, ok := bootCfg.NOSRepos[nosType]
+	if !ok {
+		types := make([]string, 0, len(bootCfg.NOSRepos))
+		for _, t := range slices.Sorted(maps.Keys(bootCfg.NOSRepos)) {
+			types = append(types, string(t))
+		}
+
+		return "", fmt.Errorf("NOS %q isn't used by the fabric, expected one of: %s", nosType, strings.Join(types, ", ")) //nolint:err113
+	}
+
+	return ref, nil
 }
 
 // getNOSBootConfig returns the NOS repos and versions the boot server uses, from the versions calculated by the running

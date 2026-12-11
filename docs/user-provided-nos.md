@@ -39,6 +39,17 @@ kubectl hhfab nos upload cumulus-mlx v5.19.0 cumulus-linux-5.19.0-mlx-amd64.bin
 An uploaded version can't be replaced. Uploading a version that the fabric doesn't use prints a warning: switches
 only get it once it's set in the Fabricator overrides (`spec.overrides.versions.fabric.nos`).
 
+## Delete
+
+To remove an uploaded version, e.g. one uploaded by mistake:
+
+```bash
+kubectl hhfab nos delete cumulus-mlx v5.19.0
+```
+
+The boot server keeps its own copy of the versions the fabric uses once it has downloaded them. Deleting such a
+version doesn't affect switches, and uploading a different image under the same version doesn't replace that copy.
+
 ## Upgrade
 
 The upgrade doesn't upload NOS images either. If the new release uses a newer NOS version (and it isn't pinned in the
