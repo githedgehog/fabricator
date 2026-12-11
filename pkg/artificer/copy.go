@@ -39,6 +39,11 @@ func CopyFile(src, dst string) error {
 		return fmt.Errorf("copying file %q to %q: %w", src, dst, err)
 	}
 
+	// some write errors, e.g. out of space on NFS, are only reported on close
+	if err := dstF.Close(); err != nil {
+		return fmt.Errorf("closing %q: %w", dst, err)
+	}
+
 	return nil
 }
 
