@@ -11,8 +11,8 @@ dario.cat/mergo
 ## explicit; go 1.18
 github.com/BurntSushi/toml
 github.com/BurntSushi/toml/internal
-# github.com/DeRuina/timberjack v1.4.10
-## explicit; go 1.24.0
+# github.com/DeRuina/timberjack v1.4.11
+## explicit; go 1.25.0
 github.com/DeRuina/timberjack
 # github.com/Masterminds/goutils v1.1.1
 ## explicit
@@ -537,7 +537,7 @@ github.com/json-iterator/go
 ## explicit; go 1.26.7
 github.com/k3s-io/helm-controller/pkg/apis/helm.cattle.io
 github.com/k3s-io/helm-controller/pkg/apis/helm.cattle.io/v1
-# github.com/klauspost/compress v1.20.3
+# github.com/klauspost/compress v1.20.5
 ## explicit; go 1.25
 github.com/klauspost/compress
 github.com/klauspost/compress/flate
