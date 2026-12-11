@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -505,7 +506,23 @@ func (env *disruptionEnv) opLeafCycle(ctx context.Context, cycle leafCycle) erro
 	if err != nil {
 		return err
 	}
-	if err := sleepCtx(ctx, disruptionRecovery+disruptionWatchAfter); err != nil {
+	addressBack, err := env.waitAddressesBack(ctx, target, res.started, settled)
+	if err != nil {
+		return fmt.Errorf("%s: %w", cycle.name, err)
+	}
+	recovered := map[string]time.Time{}
+	watchFrom := settled
+	for probe, servers := range env.probeServers {
+		for _, s := range servers {
+			if at := addressBack[s]; at.After(recovered[probe]) {
+				recovered[probe] = at
+			}
+		}
+		if recovered[probe].After(watchFrom) {
+			watchFrom = recovered[probe]
+		}
+	}
+	if err := sleepCtx(ctx, time.Until(watchFrom.Add(disruptionRecovery+disruptionWatchAfter))); err != nil {
 		return err
 	}
 	// the Agents are judged as they are at the end of the watch, not when the leaf came back
@@ -526,7 +543,7 @@ func (env *disruptionEnv) opLeafCycle(ctx context.Context, cycle leafCycle) erro
 		return fmt.Errorf("%s: probes stopped recording, the traffic can't be judged: %s", cycle.name, strings.Join(stale, ", ")) //nolint:err113
 	}
 
-	v, err := judgeLeafCycle(tl, env.probeClasses, target, leafCycleTimes{from: env.cursor, requested: res.started, settled: settled, end: end})
+	v, err := judgeLeafCycle(tl, env.probeClasses, target, leafCycleTimes{from: env.cursor, requested: res.started, settled: settled, recovered: recovered, end: end})
 	if err != nil {
 		return fmt.Errorf("%s: %w", cycle.name, err)
 	}
@@ -562,6 +579,8 @@ type leafCycleTimes struct {
 	from      time.Time // where the traffic check starts: the end of the previous check
 	requested time.Time // when the cycle was requested from the Agent
 	settled   time.Time // when the leaf was back and had applied its config
+	// recovered holds, per probe, when a server at its ends got its address back, if it lost it
+	recovered map[string]time.Time
 	end       time.Time // where the traffic check ends
 }
 
@@ -578,6 +597,8 @@ type leafCycleVerdict struct {
 //   - strict pairs don't cross the leaf and may lose nothing
 //   - hard and soft pairs may lose nothing before the request, may lose pings until the leaf has
 //     applied its config and the dataplane had disruptionRecovery to converge, and nothing after that
+//   - a pair with a server that got its address back after the leaf applied its config gets
+//     disruptionRecovery from that moment instead
 //   - soft pairs have the other leaf to go through, so from the request on none of their loss
 //     windows may last more than disruptionESLAGMaxLoss
 func judgeLeafCycle(tl []probeTimeline, class map[string]probeClass, target string, at leafCycleTimes) (leafCycleVerdict, error) {
@@ -597,7 +618,15 @@ func judgeLeafCycle(tl []probeTimeline, class map[string]probeClass, target stri
 	}
 	lostStrict := lostPings(strict, at.from, at.end)
 	lostBefore := lostPings(away, at.from, at.requested)
-	lostAfter := lostPings(away, at.settled.Add(disruptionRecovery), at.end)
+	var lostAfter []lostPing
+	for _, p := range away {
+		from := at.settled
+		if r := at.recovered[p.Probe]; r.After(from) {
+			from = r
+		}
+		lostAfter = append(lostAfter, lostPings([]probeTimeline{p}, from.Add(disruptionRecovery), at.end)...)
+	}
+	slices.SortStableFunc(lostAfter, func(a, b lostPing) int { return a.At.Compare(b.At) })
 	lostSoft := lostPings(soft, at.requested, at.end)
 
 	v := leafCycleVerdict{away: lostPings(away, at.from, at.end)}
@@ -630,6 +659,75 @@ func judgeLeafCycle(tl []probeTimeline, class map[string]probeClass, target stri
 	}
 
 	return v, nil
+}
+
+// waitAddressesBack waits for the probing servers attached to the leaf alone to have their address
+// again and returns, per server, when it got it back on the runner's clock, if it lost it while the
+// leaf was away.
+func (env *disruptionEnv) waitAddressesBack(ctx context.Context, target string, since, settled time.Time) (map[string]time.Time, error) {
+	out := map[string]time.Time{}
+	for _, s := range env.sc.SingleLeaf[target] {
+		ip, ok := env.serverIPs[s.Name]
+		if !ok {
+			continue
+		}
+		ssh, err := env.testCtx.getSSH(ctx, s.Name)
+		if err != nil {
+			return nil, fmt.Errorf("getting SSH for %s: %w", s.Name, err)
+		}
+		timeout := max(time.Until(settled.Add(disruptionAddressMax)), disruptionPollInterval)
+		if err := wait.PollUntilContextTimeout(ctx, disruptionPollInterval, timeout, true, func(ctx context.Context) (bool, error) {
+			stdout, stderr, err := ssh.Run(ctx, "ip -o -4 addr show to "+ip.String())
+			if err != nil {
+				slog.Debug("Checking the server address", "server", s.Name, "err", err, "stderr", stderr)
+
+				return false, nil
+			}
+
+			return strings.TrimSpace(stdout) != "", nil
+		}); err != nil {
+			return nil, fmt.Errorf("%s has no address %s %s after %s applied its config: %w", s.Name, ip, disruptionAddressMax, target, err)
+		}
+
+		off := env.tw.Offset(s.Name)
+		cmd := fmt.Sprintf("journalctl -u systemd-networkd -o short-unix --no-pager --since @%d", since.Add(off).Unix())
+		stdout, stderr, err := ssh.Run(ctx, cmd)
+		if err != nil {
+			return nil, fmt.Errorf("reading the network log of %s: %w: %s", s.Name, err, stderr)
+		}
+		if at, ok := leaseAcquiredAt(stdout, ip); ok {
+			out[s.Name] = at.Add(-off)
+			slog.Info("Server got its address back", "server", s.Name, "address", ip, "after-applied", out[s.Name].Sub(settled).Round(100*time.Millisecond))
+		}
+	}
+
+	return out, nil
+}
+
+// leaseAcquiredAt returns when the network log, read with -o short-unix, last shows the DHCP
+// lease of the address acquired.
+func leaseAcquiredAt(journal string, ip netip.Addr) (time.Time, bool) {
+	var at time.Time
+	found := false
+	needle := "DHCPv4 address " + ip.String() + "/"
+	for line := range strings.Lines(journal) {
+		if !strings.Contains(line, needle) || !strings.Contains(line, " acquired ") {
+			continue
+		}
+		stamp, _, _ := strings.Cut(line, " ")
+		secs, usecs, _ := strings.Cut(stamp, ".")
+		s, err := strconv.ParseInt(secs, 10, 64)
+		if err != nil {
+			continue
+		}
+		us, err := strconv.ParseInt(usecs, 10, 64)
+		if err != nil || len(usecs) != 6 {
+			continue
+		}
+		at, found = time.Unix(s, us*int64(time.Microsecond)), true
+	}
+
+	return at, found
 }
 
 // waitAgentBack waits for the Agent of the switch to come back from the cycle and returns when it saw that.

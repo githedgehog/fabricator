@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/netip"
 	"path/filepath"
 	"time"
 
@@ -56,6 +57,10 @@ const (
 	// to converge; after that, loss is checked for disruptionWatchAfter
 	disruptionRecovery   = 5 * time.Second
 	disruptionWatchAfter = 30 * time.Second
+	// a server attached to the leaf alone loses its DHCP lease while the leaf is away and asks
+	// again on its own retry schedule, so its pairs get disruptionRecovery from when it has its
+	// address back; it has disruptionAddressMax from the leaf applying its config to get it
+	disruptionAddressMax = 2 * time.Minute
 
 	disruptionExternalTarget = "1.0.0.1"
 	disruptionTouchLabel     = meta.BenchTouchLabel
@@ -116,6 +121,10 @@ type disruptionEnv struct {
 	aw      *agentWatch
 	// probeClasses maps a probe name to its class
 	probeClasses map[string]probeClass
+	// probeServers maps a probe name to the servers at its ends
+	probeServers map[string][]string
+	// serverIPs maps a probing server to the address its probes use
+	serverIPs map[string]netip.Addr
 	// cursor is where the next traffic check starts, so no moment is checked twice
 	cursor      time.Time
 	evidenceDir string
@@ -185,6 +194,8 @@ func (testCtx *VPCPeeringTestCtx) setupDisruption(ctx context.Context) *disrupti
 		kube:         kube,
 		sc:           sc,
 		probeClasses: map[string]probeClass{},
+		probeServers: map[string][]string{},
+		serverIPs:    map[string]netip.Addr{},
 		touched:      map[string]bool{},
 		noted:        map[string]bool{},
 	}

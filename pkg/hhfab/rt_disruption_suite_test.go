@@ -6,6 +6,7 @@ package hhfab
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -104,6 +105,48 @@ func TestJudgeLeafCycle(t *testing.T) {
 
 	_, err := judgeLeafCycle([]probeTimeline{{Probe: "unclassified"}}, class, "leaf-02", at)
 	require.ErrorIs(t, err, errUnknownProbeClass)
+}
+
+func TestJudgeLeafCycleAddressBackLate(t *testing.T) {
+	base := time.Unix(1782458000, 0)
+	at := leafCycleTimes{
+		from: base, requested: base.Add(time.Second), settled: base.Add(time.Minute), end: base.Add(2 * time.Minute),
+		recovered: map[string]time.Time{"hard": base.Add(70 * time.Second)},
+	}
+	class := map[string]probeClass{"hard": probeHard, "other": probeHard}
+
+	// down until 3s after the address is back: past the settle, within the recovery from the address
+	lost := lostRun("hard", base.Add(2*time.Second), 355)
+	v, err := judgeLeafCycle([]probeTimeline{{Probe: "hard", Samples: lostSamples(lost)}}, class, "leaf-02", at)
+	require.NoError(t, err)
+	require.Empty(t, v.failures)
+
+	// lost after the recovery from the address
+	lost = lostRun("hard", base.Add(80*time.Second), 1)
+	v, err = judgeLeafCycle([]probeTimeline{{Probe: "hard", Samples: lostSamples(lost)}}, class, "leaf-02", at)
+	require.NoError(t, err)
+	require.Len(t, v.failures, 1)
+	require.Contains(t, v.failures[0], "after leaf-02 applied its config")
+
+	// a pair whose servers kept their address is still judged from the settle
+	lost = lostRun("other", base.Add(70*time.Second), 1)
+	v, err = judgeLeafCycle([]probeTimeline{{Probe: "other", Samples: lostSamples(lost)}}, class, "leaf-02", at)
+	require.NoError(t, err)
+	require.Len(t, v.failures, 1)
+}
+
+func TestLeaseAcquiredAt(t *testing.T) {
+	journal := `1765412771.123456 server-9 systemd-networkd[2533]: enp2s1.1002: Lost carrier
+1765412776.000001 server-9 systemd-networkd[2533]: enp2s1.1002: DHCP lease lost
+1765412790.500000 server-9 systemd-networkd[2533]: enp2s0: DHCPv4 address 172.31.8.10/24 acquired from 172.31.8.2
+1765413798.250000 server-9 systemd-networkd[2533]: enp2s1.1002: DHCPv4 address 10.20.2.2/24, gateway 10.20.2.1 acquired from 172.30.0.1
+`
+	at, ok := leaseAcquiredAt(journal, netip.MustParseAddr("10.20.2.2"))
+	require.True(t, ok)
+	require.Equal(t, time.Unix(1765413798, 250000000).UnixMilli(), at.UnixMilli())
+
+	_, ok = leaseAcquiredAt(journal, netip.MustParseAddr("10.20.2.20"))
+	require.False(t, ok)
 }
 
 func lostSamples(lost []lostPing) []pingSample {

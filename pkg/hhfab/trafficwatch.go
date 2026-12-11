@@ -240,6 +240,11 @@ func (w *trafficWatch) Start(ctx context.Context) error {
 	return nil
 }
 
+// Offset is the server's clock minus the runner's, as measured at Start.
+func (w *trafficWatch) Offset(server string) time.Duration {
+	return w.offsets[server]
+}
+
 // ClockDrift re-measures the server clocks and returns the largest change of an offset since
 // Start. A large drift makes the placement of lost pings in a window unreliable.
 func (w *trafficWatch) ClockDrift(ctx context.Context) (time.Duration, error) {

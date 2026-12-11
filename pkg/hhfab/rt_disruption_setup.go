@@ -426,6 +426,8 @@ func (env *disruptionEnv) buildProbes(ctx context.Context, matrix *ConnectivityM
 			name := fmt.Sprintf("%s -> %s", src.Server.Name, dst.Server.Name)
 			probes = append(probes, trafficProbe{Name: name, From: src.Server.Name, FromSSH: ssh, To: dst.Server.IP})
 			env.probeClasses[name] = classify(src.Server.Name, dst.Server.Name)
+			env.probeServers[name] = []string{src.Server.Name, dst.Server.Name}
+			env.serverIPs[src.Server.Name] = src.Server.IP
 		}
 	}
 
@@ -455,6 +457,8 @@ func (env *disruptionEnv) buildProbes(ctx context.Context, matrix *ConnectivityM
 		name := fmt.Sprintf("%s -> external", d.server.Name)
 		probes = append(probes, trafficProbe{Name: name, From: d.server.Name, FromSSH: ssh, To: netip.MustParseAddr(disruptionExternalTarget)})
 		env.probeClasses[name] = probeSoft
+		env.probeServers[name] = []string{d.server.Name}
+		env.serverIPs[d.server.Name] = src.Server.IP
 		if onTarget[d.server.Name] {
 			env.probeClasses[name] = probeHard
 		}
