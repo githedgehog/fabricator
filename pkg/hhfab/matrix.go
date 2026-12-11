@@ -886,7 +886,7 @@ func runMatrixProtoPortPhase(ctx context.Context, opts TestConnectivityOpts, mat
 
 						switch pp.Protocol {
 						case "icmp":
-							if pe := checkPing(ctx, opts.PingsCount, deps.slots, fromName, toName, fromSSH, toIP, nil, expected); pe != nil {
+							if pe := checkPing(ctx, opts.PingsCount, deps.slots, fromName, toName, fromSSH, toIP, nil, expected, opts.virtualSwitches); pe != nil {
 								deps.errChan <- pe
 							}
 						case "tcp":
