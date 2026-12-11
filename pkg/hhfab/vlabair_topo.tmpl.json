@@ -1,5 +1,6 @@
 {
   "format": "JSON",
+  "name": "{{ $.Name }}",
   "content": {
     "nodes": {
       {{ range $idx, $node := $.Nodes }}
@@ -16,11 +17,19 @@
         },
         "pxehost": false,
         "secureboot": false,
-        "oob": false,
+        "oob": {{ $node.OOB }},
         "emulation_type": null,
         "network_pci": {},
-        "management_ip": "{{ $node.IP }}",
-        "management_mac": "{{ $node.MAC }}",
+        {{- if or $node.Model $node.Role }}
+        "labels": {
+          {{- if $node.Model }}
+          "model": "{{ $node.Model }}"{{ if $node.Role }},{{ end }}
+          {{- end }}
+          {{- if $node.Role }}
+          "role": "{{ $node.Role }}"
+          {{- end }}
+        },
+        {{- end }}
         "cpu_options": [],
         "storage_pci": {}
       }
@@ -38,34 +47,14 @@
           "mac": "{{ $enp.MAC }}"
         }
         {{ end }}
+        {{- if $link.Outbound }},
+        "outbound"
+        {{- end }}
       ]
       {{ end }}
     ],
-    "oob": {
-      "nodes": {
-        "oob-mgmt-server": {
-          "cpu": 8,
-          "memory": 8192,
-          "storage": 100
-        },
-        "oob-mgmt-switch": {
-          "cpu": 1,
-          "memory": 2048,
-          "storage": 10
-        }
-      },
-      "enable_dhcp": true
-    },
-    "netq": {
-      "nodes": {
-        "netq-ts": {
-          "cpu": 4,
-          "memory": 6144,
-          "storage": 64,
-          "os": "netq-ts-cloud-4.15.0",
-          "nic_model": "virtio"
-        }
-      }
-    }
+    "instructions": {{ json $.Instructions }},
+    "services": {{ json $.Services }},
+    "oob": false
   }
 }

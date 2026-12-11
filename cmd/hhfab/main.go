@@ -1580,10 +1580,29 @@ func Run(ctx context.Context) error {
 						Hidden: !preview,
 						Name:   "air",
 						Usage:  "[PREVIEW] generate nvidia air topology and helpers",
-						Flags:  flatten(defaultFlags, hModeFlags),
+						Flags: flatten(defaultFlags, hModeFlags, []cli.Flag{
+							&cli.StringFlag{
+								Name:  "name",
+								Usage: "name of the Air simulation",
+								Value: hhfab.AirDefaultName,
+							},
+							&cli.StringFlag{
+								Name:  "switch-model",
+								Usage: "NVIDIA switch model to label the Air switches with (empty for none), they still run Cumulus VX",
+								Value: hhfab.AirDefaultSwitchModel,
+							},
+							&cli.StringFlag{
+								Name:  "switch-os",
+								Usage: "Air image for the switches (default: cumulus-vx-<Cumulus version this release runs on NVIDIA switches>)",
+							},
+						}),
 						Before: before(false),
-						Action: func(_ *cli.Context) error {
-							if err := hhfab.AirGenerate(ctx, workDir, cacheDir, hhfab.HydrateMode(hydrateMode)); err != nil {
+						Action: func(c *cli.Context) error {
+							if err := hhfab.AirGenerate(ctx, workDir, cacheDir, hhfab.HydrateMode(hydrateMode), hhfab.AirOpts{
+								Name:        c.String("name"),
+								SwitchModel: c.String("switch-model"),
+								SwitchOS:    c.String("switch-os"),
+							}); err != nil {
 								return fmt.Errorf("air: %w", err)
 							}
 
