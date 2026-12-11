@@ -272,6 +272,31 @@ func main() {
 							return nil
 						},
 					},
+					{
+						Name:      "delete",
+						Usage:     "Delete NOS image from the control node",
+						ArgsUsage: "<nos> <version>",
+						Flags: []cli.Flag{
+							verboseFlag,
+						},
+						Before: func(_ *cli.Context) error {
+							return setupLogger(verbose)
+						},
+						Action: func(cCtx *cli.Context) error {
+							if cCtx.NArg() != 2 {
+								return cli.Exit("NOS and version expected", 1)
+							}
+
+							if err := hhfabctl.NOSDelete(ctx, hhfabctl.NOSDeleteOpts{
+								Type:    cCtx.Args().Get(0),
+								Version: cCtx.Args().Get(1),
+							}); err != nil {
+								return fmt.Errorf("deleting NOS: %w", err)
+							}
+
+							return nil
+						},
+					},
 				},
 			},
 			{
