@@ -40,7 +40,7 @@ require (
 	github.com/urfave/cli/v2 v2.27.7
 	github.com/vbauerster/mpb/v8 v8.17.0
 	github.com/vishvananda/netlink v1.3.1
-	go.githedgehog.com/fabric v0.146.7
+	go.githedgehog.com/fabric v0.148.0
 	go.githedgehog.com/libmeta v0.4.0
 	go.podman.io/image/v5 v5.42.1
 	golang.org/x/crypto v0.60.0
@@ -147,7 +147,7 @@ require (
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
 	github.com/josharian/native v1.1.0 // indirect
 	github.com/json-iterator/go v1.1.12 // indirect
-	github.com/klauspost/compress v1.20.3 // indirect
+	github.com/klauspost/compress v1.20.5 // indirect
 	github.com/klauspost/pgzip v1.2.7 // indirect
 	github.com/kr/fs v0.1.0 // indirect
 	github.com/leodido/go-urn v1.5.0 // indirect
