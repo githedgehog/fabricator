@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -167,9 +168,13 @@ func DoInstall(ctx context.Context, workDir string, yes bool) error {
 	return nil
 }
 
-func DoUpgrade(ctx context.Context, workDir string, yes, skipChecks bool) error {
+func DoUpgrade(ctx context.Context, workDir string, yes, skipChecks bool, overrides OverridesMode) error {
 	ctx, cancel := context.WithTimeout(ctx, 40*time.Minute)
 	defer cancel()
+
+	if !slices.Contains(OverridesModes, overrides) {
+		return fmt.Errorf("invalid overrides mode %q, expected one of %v", overrides, OverridesModes) //nolint:err113
+	}
 
 	rawMarker, err := os.ReadFile(InstallMarkerFile)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -208,6 +213,7 @@ func DoUpgrade(ctx context.Context, workDir string, yes, skipChecks bool) error 
 			WorkDir:    workDir,
 			Yes:        yes,
 			SkipChecks: skipChecks,
+			Overrides:  overrides,
 		}).Run(ctx); err != nil {
 			return fmt.Errorf("running control upgrade: %w", err)
 		}

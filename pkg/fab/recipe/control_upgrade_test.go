@@ -15,6 +15,9 @@ import (
 	fcintapi "go.githedgehog.com/fabric/api/fcint/v1alpha1"
 	fmeta "go.githedgehog.com/fabric/api/meta"
 	wiringapi "go.githedgehog.com/fabric/api/wiring/v1beta1"
+	fabapi "go.githedgehog.com/fabricator/api/fabricator/v1beta1"
+	"go.githedgehog.com/fabricator/api/meta"
+	"go.githedgehog.com/fabricator/pkg/fab"
 	"go.githedgehog.com/fabricator/pkg/fab/comp"
 	kmetav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -125,4 +128,79 @@ func TestIsBroadcomSONiC(t *testing.T) {
 		require.Equal(t, want, isBroadcomSONiC(&wiringapi.SwitchProfileSpec{NOSType: nosType}), "NOS type %q", nosType)
 	}
 	require.True(t, isBroadcomSONiC(nil), "no switch profile")
+}
+
+func TestHandleOverrides(t *testing.T) {
+	t.Parallel()
+
+	pinned := fabapi.FabOverrides{Versions: fabapi.Versions{Fabric: fabapi.FabricVersions{Agent: "v0.0.1"}}}
+	emptyMaps := fabapi.FabOverrides{Versions: fabapi.Versions{Fabric: fabapi.FabricVersions{
+		NOS:  map[fmeta.NOSType]meta.Version{}, //nolint:exhaustive
+		ONIE: map[string]meta.Version{},
+	}}}
+
+	for name, test := range map[string]struct {
+		overrides fabapi.FabOverrides
+		mode      OverridesMode
+		err       string
+		reset     bool
+	}{
+		"none":           {mode: OverridesReject},
+		"empty maps":     {overrides: emptyMaps, mode: OverridesReject},
+		"reject":         {overrides: pinned, mode: OverridesReject, err: "--overrides=accept"},
+		"unknown mode":   {overrides: pinned, mode: "keep", err: "unknown overrides mode"},
+		"accept":         {overrides: pinned, mode: OverridesAccept},
+		"reset":          {overrides: pinned, mode: OverridesReset, reset: true},
+		"reset but none": {mode: OverridesReset},
+		"reset fabricator pinned": {
+			overrides: fabapi.FabOverrides{Versions: fabapi.Versions{Fabricator: fabapi.FabricatorVersions{Controller: "v0.0.1"}}},
+			mode:      OverridesReset,
+			err:       "can't be reset",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			c := &ControlUpgrade{Overrides: test.mode, Fab: fabapi.Fabricator{Spec: fabapi.FabricatorSpec{Overrides: test.overrides}}}
+			require.NoError(t, c.Fab.CalculateVersions(fab.Versions))
+
+			err := c.handleOverrides()
+			if test.err != "" {
+				require.ErrorContains(t, err, test.err)
+
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, test.reset, c.resetOverrides)
+
+			if test.reset {
+				require.True(t, overridesEmpty(c.Fab.Spec.Overrides))
+				require.Equal(t, fab.Versions.Fabric.Agent, c.Fab.Status.Versions.Fabric.Agent, "versions must be recalculated")
+			} else if test.mode == OverridesAccept {
+				require.Equal(t, test.overrides.Versions.Fabric.Agent, c.Fab.Status.Versions.Fabric.Agent)
+			}
+		})
+	}
+}
+
+func TestClearOverrides(t *testing.T) {
+	t.Parallel()
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, fabapi.AddToScheme(scheme))
+	kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(&fabapi.Fabricator{
+		Name: comp.FabName, Namespace: comp.FabNamespace,
+		Spec: fabapi.FabricatorSpec{
+			Config:    fabapi.FabConfig{Control: fabapi.ControlConfig{JoinToken: "keep"}},
+			Overrides: fabapi.FabOverrides{Versions: fabapi.Versions{Fabric: fabapi.FabricVersions{Agent: "v0.0.1"}}},
+		},
+	}).Build()
+
+	_, err := clearOverrides(t.Context(), kube)
+	require.NoError(t, err)
+
+	f := &fabapi.Fabricator{}
+	require.NoError(t, kube.Get(t.Context(), kclient.ObjectKey{Name: comp.FabName, Namespace: comp.FabNamespace}, f))
+	require.True(t, overridesEmpty(f.Spec.Overrides))
+	require.Equal(t, "keep", f.Spec.Config.Control.JoinToken)
 }
