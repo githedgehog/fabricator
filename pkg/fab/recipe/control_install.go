@@ -185,8 +185,11 @@ func (c *ControlInstall) installK8s(ctx context.Context) (kclient.Client, error)
 	if err != nil {
 		return nil, fmt.Errorf("k3s registries: %w", err)
 	}
-	if err := os.WriteFile(k3s.KubeRegistriesPath, []byte(regCfg), 0o600); err != nil {
-		return nil, fmt.Errorf("writing file %q: %w", k3s.KubeRegistriesPath, err)
+	// registry users are regenerated on every install run, so after a restart of the install
+	// the already running k3s would keep using the credentials from the previous run
+	registriesReplaced, err := fabnode.EnforceControlRegistries(regCfg)
+	if err != nil {
+		return nil, fmt.Errorf("enforcing k3s registries: %w", err)
 	}
 
 	regURL, err := comp.RegistryURL(c.Fab)
@@ -220,6 +223,14 @@ func (c *ControlInstall) installK8s(ctx context.Context) (kclient.Client, error)
 
 	if err := cmd.Run(); err != nil {
 		return nil, fmt.Errorf("running k3s install: %w", err)
+	}
+
+	if registriesReplaced {
+		slog.Info("K3s registries.yaml replaced, restarting k3s to load it")
+
+		if err := fabnode.RestartK3sServer(ctx); err != nil {
+			return nil, fmt.Errorf("restarting k3s: %w", err)
+		}
 	}
 
 	if err := c.installK9s(); err != nil {
