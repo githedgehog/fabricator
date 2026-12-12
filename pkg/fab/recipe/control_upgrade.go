@@ -21,6 +21,7 @@ import (
 	agentapi "go.githedgehog.com/fabric/api/agent/v1beta1"
 	fcintapi "go.githedgehog.com/fabric/api/fcint/v1alpha1"
 	gwapi "go.githedgehog.com/fabric/api/gateway/v1alpha1"
+	fmeta "go.githedgehog.com/fabric/api/meta"
 	vpcapi "go.githedgehog.com/fabric/api/vpc/v1beta1"
 	wiringapi "go.githedgehog.com/fabric/api/wiring/v1beta1"
 	"go.githedgehog.com/fabric/pkg/util/kubeutil"
@@ -261,6 +262,10 @@ func (c *ControlUpgrade) checkUpgradeConstraints(ctx context.Context, kube kclie
 				return fmt.Errorf("agent %s version %s does not satisfy constraint %s", ag.Name, agVersion, fabAgentConstr) //nolint:err113
 			}
 
+			if !isBroadcomSONiC(ag.Spec.SwitchProfile) {
+				continue
+			}
+
 			nosVersion, err := semver.NewVersion(fab.CleanupFabricNOSVersion(ag.Status.State.NOS.SoftwareVersion))
 			if err != nil {
 				return fmt.Errorf("parsing agent %s NOS version: %w", ag.Name, err)
@@ -274,6 +279,12 @@ func (c *ControlUpgrade) checkUpgradeConstraints(ctx context.Context, kube kclie
 
 	// not starting the upgrade if the running fabric controller isn't done with all objects
 	return checkFabricCtrlReady(ctx, kube)
+}
+
+// isBroadcomSONiC reports whether the NOS constraint applies to the agent's switch. A missing NOS type counts as
+// Broadcom SONiC, so the check isn't silently skipped.
+func isBroadcomSONiC(sp *wiringapi.SwitchProfileSpec) bool {
+	return sp == nil || sp.NOSType == "" || slices.Contains(fmeta.NOSTypesSONiCBCM, sp.NOSType)
 }
 
 func (c *ControlUpgrade) uploadAirgap(ctx context.Context, username, password string) error {
