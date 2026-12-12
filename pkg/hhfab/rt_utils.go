@@ -1668,16 +1668,21 @@ func (a *vpcSubnetAllocator) allocSubnet() (netip.Prefix, error) {
 	return p, nil
 }
 
-// makeVPCAttachment creates a VPCAttachment with the standard {conn}--{vpc}--{subnet} naming.
-func makeVPCAttachment(connName, vpcName, subnetName string) *vpcapi.VPCAttachment {
+// makeVPCAttachment creates a VPCAttachment of conn named by vpcAttachmentName.
+func makeVPCAttachment(conn *wiringapi.Connection, serverConns []wiringapi.Connection, vpcName, subnetName string) (*vpcapi.VPCAttachment, error) {
+	name, err := vpcAttachmentName(conn, serverConns, vpcName, subnetName)
+	if err != nil {
+		return nil, err
+	}
+
 	return &vpcapi.VPCAttachment{
-		Name:      fmt.Sprintf("%s--%s--%s", connName, vpcName, subnetName),
+		Name:      name,
 		Namespace: kmetav1.NamespaceDefault,
 		Spec: vpcapi.VPCAttachmentSpec{
-			Connection: connName,
+			Connection: conn.Name,
 			Subnet:     fmt.Sprintf("%s/%s", vpcName, subnetName),
 		},
-	}
+	}, nil
 }
 
 // gatewayPeeringSpec peers two VPCs through the gateway group.

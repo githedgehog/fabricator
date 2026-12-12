@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -656,6 +657,87 @@ func TestServerTopology(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.Equal(t, test.expected, topology)
+		})
+	}
+}
+
+func TestVPCAttachmentName(t *testing.T) {
+	eslag := &wiringapi.Connection{
+		Name: "server-02--eslag--sn4600c-01--sn4600c-02",
+		Spec: wiringapi.ConnectionSpec{
+			ESLAG: &wiringapi.ConnESLAG{
+				Links: []wiringapi.ServerToSwitchLink{
+					{Server: wiringapi.NewBasePortName("server-02/enp2s1"), Switch: wiringapi.NewBasePortName("sn4600c-01/E1/1")},
+					{Server: wiringapi.NewBasePortName("server-02/enp2s2"), Switch: wiringapi.NewBasePortName("sn4600c-02/E1/1")},
+				},
+			},
+		},
+	}
+
+	mhLeaf1 := seUnbundledConn("server-03", "leaf-01")
+	mhLeaf2 := seUnbundledConn("server-03", "leaf-02")
+	mhLeaf2Second := seUnbundledConn("server-03", "leaf-02")
+	mhLeaf2Second.Name += "-2"
+	mhLeaf2Second.Spec.Unbundled.Link.Server = wiringapi.NewBasePortName("server-03/enp2s2")
+	mhLeaf2Second.Spec.Unbundled.Link.Switch = wiringapi.NewBasePortName("leaf-02/E1/2")
+
+	for _, test := range []struct {
+		name        string
+		conn        *wiringapi.Connection
+		serverConns []wiringapi.Connection
+		vpc         string
+		expected    string
+		err         bool
+	}{
+		{
+			name:     "unbundled",
+			conn:     seUnbundledConn("server-01", "leaf-01"),
+			vpc:      "vpc-01",
+			expected: "server-01--vpc-01--subnet-01",
+		},
+		{
+			name:     "eslag",
+			conn:     eslag,
+			vpc:      "regular-01",
+			expected: "server-02--regular-01--subnet-01",
+		},
+		{
+			name:        "multihomed",
+			conn:        mhLeaf2,
+			serverConns: []wiringapi.Connection{*mhLeaf1, *mhLeaf2},
+			vpc:         "vpc-01",
+			expected:    "server-03--leaf-02--vpc-01--subnet-01",
+		},
+		{
+			name:        "multihomed but not unbundled",
+			conn:        eslag,
+			serverConns: []wiringapi.Connection{*eslag, *mhLeaf1},
+			vpc:         "vpc-01",
+			err:         true,
+		},
+		{
+			name:        "multihomed with two links to the same switch",
+			conn:        mhLeaf2,
+			serverConns: []wiringapi.Connection{*mhLeaf1, *mhLeaf2, *mhLeaf2Second},
+			vpc:         "vpc-01",
+			err:         true,
+		},
+		{
+			name: "too long",
+			conn: seUnbundledConn("server-"+strings.Repeat("a", meta.MaxNameLength), "leaf-01"),
+			vpc:  "vpc-01",
+			err:  true,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			name, err := vpcAttachmentName(test.conn, test.serverConns, test.vpc, "subnet-01")
+			if test.err {
+				require.Error(t, err)
+
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, test.expected, name)
 		})
 	}
 }
