@@ -144,6 +144,15 @@ func Run(ctx context.Context) error {
 		Destination: &skipChecks,
 	}
 
+	overrides := string(recipe.OverridesReject)
+	overridesFlag := &cli.StringFlag{
+		Name:        "overrides",
+		Usage:       fmt.Sprintf("what to do with fabricator spec.overrides if set, one of %v (reset clears them)", recipe.OverridesModes),
+		EnvVars:     []string{"HHFAB_OVERRIDES"},
+		Value:       overrides,
+		Destination: &overrides,
+	}
+
 	defaultFlags := []cli.Flag{
 		yesFlag,
 		workDirFlag,
@@ -177,10 +186,10 @@ func Run(ctx context.Context) error {
 			{
 				Name:   "upgrade",
 				Usage:  "upgrade node",
-				Flags:  flatten(defaultFlags, []cli.Flag{skipChecksFlag}),
+				Flags:  flatten(defaultFlags, []cli.Flag{skipChecksFlag, overridesFlag}),
 				Before: before(true),
 				Action: func(_ *cli.Context) error {
-					err := recipe.DoUpgrade(ctx, workDir, yes, skipChecks)
+					err := recipe.DoUpgrade(ctx, workDir, yes, skipChecks, recipe.OverridesMode(overrides))
 					if err != nil {
 						return fmt.Errorf("upgrading: %w", err)
 					}

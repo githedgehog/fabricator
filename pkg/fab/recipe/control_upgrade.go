@@ -5,6 +5,7 @@ package recipe
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -39,20 +40,36 @@ import (
 	fabnode "go.githedgehog.com/fabricator/pkg/fab/node"
 	appsapi "k8s.io/api/apps/v1"
 	coreapi "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	kapierrors "k8s.io/apimachinery/pkg/api/errors"
 	kmetav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	ktypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/util/retry"
 	kclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
 
+// OverridesMode is what the upgrade does when the Fabricator has spec.overrides set
+type OverridesMode string
+
+const (
+	OverridesReject OverridesMode = "reject"
+	OverridesAccept OverridesMode = "accept"
+	OverridesReset  OverridesMode = "reset"
+)
+
+var OverridesModes = []OverridesMode{OverridesReject, OverridesAccept, OverridesReset}
+
 type ControlUpgrade struct {
 	WorkDir    string
 	Yes        bool
 	SkipChecks bool
+	Overrides  OverridesMode
 	Fab        fabapi.Fabricator
 	Control    fabapi.ControlNode
 	Nodes      []fabapi.FabNode
+
+	resetOverrides bool
 }
 
 func (c *ControlUpgrade) Run(ctx context.Context) error {
@@ -112,6 +129,10 @@ func (c *ControlUpgrade) Run(ctx context.Context) error {
 		if err := c.checkUpgradeConstraints(ctx, kube); err != nil {
 			return fmt.Errorf("checking upgrade constraints: %w", err)
 		}
+	}
+
+	if err := c.handleOverrides(); err != nil {
+		return err
 	}
 
 	c.Fab.Status.IsBootstrap = false
@@ -287,6 +308,61 @@ func isBroadcomSONiC(sp *wiringapi.SwitchProfileSpec) bool {
 	return sp == nil || sp.NOSType == "" || slices.Contains(fmeta.NOSTypesSONiCBCM, sp.NOSType)
 }
 
+func overridesEmpty(o fabapi.FabOverrides) bool {
+	// Semantic treats nil and empty maps as equal
+	return apiequality.Semantic.DeepEqual(o, fabapi.FabOverrides{})
+}
+
+// handleOverrides applies the overrides mode to non-empty spec.overrides, as they'd keep pinning versions after the
+// upgrade. Reset clears them from the versions used by the upgrade here and from the cluster in installFabricator,
+// once the new fabricator-ctrl is up. Its first reconcile still sees the overrides, so pinned fabricator versions
+// would make it roll itself back and can't be reset this way.
+func (c *ControlUpgrade) handleOverrides() error {
+	if overridesEmpty(c.Fab.Spec.Overrides) {
+		return nil
+	}
+
+	overrides, err := json.Marshal(c.Fab.Spec.Overrides)
+	if err != nil {
+		return fmt.Errorf("marshaling overrides: %w", err)
+	}
+
+	switch c.Overrides {
+	case OverridesAccept:
+		slog.Warn("Upgrading with version overrides, they're kept after the upgrade", "overrides", string(overrides))
+	case OverridesReset:
+		if c.Fab.Spec.Overrides.Versions.Fabricator != (fabapi.FabricatorVersions{}) {
+			return fmt.Errorf("fabricator versions are overridden %s, they can't be reset during the upgrade, "+ //nolint:err113
+				"remove spec.overrides.versions.fabricator from fab/default in the fab namespace first", overrides)
+		}
+
+		slog.Warn("Resetting version overrides", "overrides", string(overrides))
+
+		c.Fab.Spec.Overrides = fabapi.FabOverrides{}
+		if err := c.Fab.CalculateVersions(fab.Versions); err != nil {
+			return fmt.Errorf("calculating versions without overrides: %w", err)
+		}
+		c.resetOverrides = true
+	case OverridesReject:
+		return fmt.Errorf("fabricator has version overrides %s, use --overrides=%s to keep or --overrides=%s to clear them", //nolint:err113
+			overrides, OverridesAccept, OverridesReset)
+	default:
+		return fmt.Errorf("unknown overrides mode %q", c.Overrides) //nolint:err113
+	}
+
+	return nil
+}
+
+// clearOverrides removes spec.overrides from the Fabricator and returns its new generation
+func clearOverrides(ctx context.Context, kube kclient.Client) (int64, error) {
+	f := &fabapi.Fabricator{Name: comp.FabName, Namespace: comp.FabNamespace}
+	if err := kube.Patch(ctx, f, kclient.RawPatch(ktypes.MergePatchType, []byte(`{"spec":{"overrides":null}}`))); err != nil {
+		return 0, fmt.Errorf("clearing fabricator overrides: %w", err)
+	}
+
+	return f.Generation, nil
+}
+
 func (c *ControlUpgrade) uploadAirgap(ctx context.Context, username, password string) error {
 	slog.Info("Uploading airgap artifacts")
 
@@ -418,6 +494,16 @@ func (c *ControlUpgrade) installFabricator(ctx context.Context, kube kclient.Cli
 		return fmt.Errorf("waiting for fabricator-ctrl ready: %w", err)
 	}
 
+	// cleared only once the new controller is up, as the old one would roll its own chart back to its defaults
+	minGen := int64(0)
+	if c.resetOverrides {
+		gen, err := clearOverrides(ctx, kube)
+		if err != nil {
+			return err
+		}
+		minGen = gen
+	}
+
 	// TODO remove if it'll be managed by control agent?
 	if err := installFile(f8r.CtlBinName, filepath.Join(f8r.BinDir, f8r.CtlDestBinName), 0o755); err != nil {
 		return fmt.Errorf("copying hhfabctl bin: %w", err)
@@ -440,7 +526,7 @@ func (c *ControlUpgrade) installFabricator(ctx context.Context, kube kclient.Cli
 	if err := waitKube(ctx, kube, comp.FabName, comp.FabNamespace,
 		&fabapi.Fabricator{}, func(obj *fabapi.Fabricator) (bool, error) {
 			for _, cond := range obj.Status.Conditions {
-				if obj.Status.LastAppliedController != version {
+				if obj.Status.LastAppliedController != version || obj.Status.LastAppliedGen < minGen {
 					return false, nil
 				}
 				if cond.Type == fabapi.ConditionApplied && cond.Status == kmetav1.ConditionTrue {
@@ -458,7 +544,7 @@ func (c *ControlUpgrade) installFabricator(ctx context.Context, kube kclient.Cli
 	if err := waitKube(ctx, kube, comp.FabName, comp.FabNamespace,
 		&fabapi.Fabricator{}, func(obj *fabapi.Fabricator) (bool, error) {
 			for _, cond := range obj.Status.Conditions {
-				if obj.Status.LastAppliedController != version {
+				if obj.Status.LastAppliedController != version || obj.Status.LastAppliedGen < minGen {
 					return false, nil
 				}
 				if time.Since(obj.Status.LastStatusCheck.Time) > 2*time.Minute {
