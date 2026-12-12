@@ -13,6 +13,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 	fcintapi "go.githedgehog.com/fabric/api/fcint/v1alpha1"
+	fmeta "go.githedgehog.com/fabric/api/meta"
+	wiringapi "go.githedgehog.com/fabric/api/wiring/v1beta1"
 	"go.githedgehog.com/fabricator/pkg/fab/comp"
 	kmetav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -104,4 +106,23 @@ func TestCheckFabricCtrlReady(t *testing.T) {
 			require.Equal(t, test.gets, gets)
 		})
 	}
+}
+
+func TestIsBroadcomSONiC(t *testing.T) {
+	t.Parallel()
+
+	for nosType, want := range map[fmeta.NOSType]bool{
+		"":                                true,
+		fmeta.NOSTypeSONiCBCMBase:         true,
+		fmeta.NOSTypeSONiCBCMCampus:       true,
+		fmeta.NOSTypeSONiCBCMVS:           true,
+		fmeta.NOSTypeSONiCCLSPlusBroadcom: false,
+		fmeta.NOSTypeSONiCCLSPlusVS:       false,
+		fmeta.NOSTypeSONiCCLSPlusMarvell:  false,
+		fmeta.NOSTypeCumulusVX:            false,
+		fmeta.NOSTypeCumulusMlx:           false,
+	} {
+		require.Equal(t, want, isBroadcomSONiC(&wiringapi.SwitchProfileSpec{NOSType: nosType}), "NOS type %q", nosType)
+	}
+	require.True(t, isBroadcomSONiC(nil), "no switch profile")
 }
