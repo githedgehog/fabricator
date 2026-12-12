@@ -333,15 +333,30 @@ func installToolbox(ctx context.Context, f fabapi.Fabricator) error {
 
 	slog.Info("Installing toolbox", "image", image)
 
-	// docker is socket activated, so it doesn't need retries until it's up; the archive is tagged as latest, tag it
-	// as the versioned registry image so it can be pulled if missing
+	// docker is socket activated, but the first call can still fail while dockerd is starting, so retry the load
+	// until the timeout; the archive is tagged as latest, tag it as the versioned registry image so it can be pulled
+	// if missing
 	archiveImage := flatcar.ToolboxImage + ":" + flatcar.ToolboxTag
 	for _, args := range [][]string{{"load", "-i", flatcar.ToolboxArchiveBin}, {"tag", archiveImage, image}, {"rmi", archiveImage}} {
-		cmd := exec.CommandContext(ctx, "docker", args...)
-		cmd.Stdout = logutil.NewSink(ctx, slog.Debug, "docker-"+args[0]+": ")
-		cmd.Stderr = logutil.NewSink(ctx, slog.Debug, "docker-"+args[0]+": ")
-		if err := cmd.Run(); err != nil {
-			return fmt.Errorf("docker %s: %w", args[0], err)
+		for attempt := 1; ; attempt++ {
+			cmd := exec.CommandContext(ctx, "docker", args...)
+			cmd.Stdout = logutil.NewSink(ctx, slog.Debug, "docker-"+args[0]+": ")
+			cmd.Stderr = logutil.NewSink(ctx, slog.Debug, "docker-"+args[0]+": ")
+			err := cmd.Run()
+			if err == nil {
+				break
+			}
+			if args[0] != "load" {
+				return fmt.Errorf("docker %s: %w", args[0], err)
+			}
+
+			slog.Debug("Retrying docker load", "attempt", attempt, "err", err)
+
+			select {
+			case <-ctx.Done():
+				return fmt.Errorf("docker %s: %w", args[0], err)
+			case <-time.After(5 * time.Second):
+			}
 		}
 	}
 
