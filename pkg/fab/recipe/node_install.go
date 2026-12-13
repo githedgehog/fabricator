@@ -338,7 +338,7 @@ func installToolbox(ctx context.Context, f fabapi.Fabricator) error {
 	// if missing
 	archiveImage := flatcar.ToolboxImage + ":" + flatcar.ToolboxTag
 	for _, args := range [][]string{{"load", "-i", flatcar.ToolboxArchiveBin}, {"tag", archiveImage, image}, {"rmi", archiveImage}} {
-		for attempt := 1; ; attempt++ {
+		for attempt := 1; attempt < 10; attempt++ {
 			cmd := exec.CommandContext(ctx, "docker", args...)
 			cmd.Stdout = logutil.NewSink(ctx, slog.Debug, "docker-"+args[0]+": ")
 			cmd.Stderr = logutil.NewSink(ctx, slog.Debug, "docker-"+args[0]+": ")
