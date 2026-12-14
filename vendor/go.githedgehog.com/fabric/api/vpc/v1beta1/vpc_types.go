@@ -743,6 +743,7 @@ func (vpc *VPC) Validate(ctx context.Context, kube kclient.Reader, fabricCfg *me
 		}
 	}
 
+	staticPrefixes := map[netip.Prefix]bool{}
 	for idx, staticRoute := range vpc.Spec.StaticRoutes {
 		if staticRoute.Prefix == "" {
 			return nil, errors.Errorf("static route #%d: prefix is required", idx)
@@ -752,13 +753,31 @@ func (vpc *VPC) Validate(ctx context.Context, kube kclient.Reader, fabricCfg *me
 		if err != nil {
 			return nil, errors.Wrapf(err, "static route #%d: failed to parse prefix %s", idx, staticRoute.Prefix)
 		}
+		if !staticNet.Addr().Is4() {
+			return nil, fmt.Errorf("static route #%d: prefix %s is not IPv4", idx, staticRoute.Prefix) //nolint:err113
+		}
 
 		if staticNet.Addr() != staticNet.Masked().Addr() {
 			return nil, errors.Errorf("static route #%d: prefix %s is invalid: inconsistent IP address and mask", idx, staticRoute.Prefix)
 		}
+		if staticPrefixes[staticNet] {
+			return nil, fmt.Errorf("static route #%d: duplicate prefix %s", idx, staticRoute.Prefix) //nolint:err113
+		}
+		staticPrefixes[staticNet] = true
 
 		if len(staticRoute.NextHops) == 0 {
 			return nil, errors.Errorf("static route #%d: at least one next hop is required", idx)
+		}
+		nextHops := map[netip.Addr]bool{}
+		for _, nextHop := range staticRoute.NextHops {
+			addr, err := netip.ParseAddr(nextHop)
+			if err != nil || !addr.Is4() {
+				return nil, fmt.Errorf("static route #%d: next hop %s is not a valid IPv4 address", idx, nextHop) //nolint:err113
+			}
+			if nextHops[addr] {
+				return nil, fmt.Errorf("static route #%d: duplicate next hop %s", idx, nextHop) //nolint:err113
+			}
+			nextHops[addr] = true
 		}
 	}
 
@@ -787,6 +806,41 @@ func (vpc *VPC) Validate(ctx context.Context, kube kclient.Reader, fabricCfg *me
 		for _, domain := range domains {
 			if _, exists := fabric.Domains[domain]; !exists {
 				return nil, fmt.Errorf("domain %s not found in fabric %s, topology.domains must name its domains", domain, vpcFabric) //nolint:err113
+			}
+		}
+
+		// the VPC could be built on any leaf in its domains, through an attachment, a peering or an external
+		if vpc.Spec.Mode == VPCModeL3VNI {
+			profiles := &wiringapi.SwitchProfileList{}
+			if err := kube.List(ctx, profiles, kclient.InNamespace(vpc.Namespace)); err != nil {
+				return nil, fmt.Errorf("failed to list switch profiles: %w", err) // TODO replace with some internal error to not expose to the user
+			}
+			unsupported := map[string]meta.NOSType{}
+			for _, sp := range profiles.Items {
+				nos, err := meta.GetNOSFeatures(sp.Spec.NOSType)
+				if err != nil {
+					return nil, fmt.Errorf("switch profile %s: %w", sp.Name, err)
+				}
+				if !nos.VPCModeL3VNI {
+					unsupported[sp.Name] = sp.Spec.NOSType
+				}
+			}
+
+			if len(unsupported) > 0 {
+				for _, domain := range domains {
+					switches := &wiringapi.SwitchList{}
+					if err := kube.List(ctx, switches, kclient.InNamespace(vpc.Namespace), kclient.MatchingLabels{
+						wiringapi.ListLabelFabric(vpcFabric): wiringapi.ListLabelValue,
+						wiringapi.ListLabelDomain(domain):    wiringapi.ListLabelValue,
+					}); err != nil {
+						return nil, fmt.Errorf("failed to list switches: %w", err) // TODO replace with some internal error to not expose to the user
+					}
+					for _, sw := range switches.Items {
+						if nosType, ok := unsupported[sw.Spec.Profile]; ok && sw.Spec.Role.IsLeaf() {
+							return nil, fmt.Errorf("vpc mode %s isn't supported on switch %s with NOS %s in domain %s", vpc.Spec.Mode, sw.Name, nosType, domain) //nolint:err113
+						}
+					}
+				}
 			}
 		}
 
