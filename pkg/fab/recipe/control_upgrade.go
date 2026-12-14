@@ -49,7 +49,7 @@ import (
 	kclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-// OverridesMode is what the upgrade does when the Fabricator has spec.overrides set
+// OverridesMode is what the upgrade does when the Fabricator spec.overrides don't match the installer ones
 type OverridesMode string
 
 const (
@@ -65,11 +65,13 @@ type ControlUpgrade struct {
 	Yes        bool
 	SkipChecks bool
 	Overrides  OverridesMode
-	Fab        fabapi.Fabricator
-	Control    fabapi.ControlNode
-	Nodes      []fabapi.FabNode
+	// BundleOverrides are the ones the installer was built with
+	BundleOverrides fabapi.FabOverrides
+	Fab             fabapi.Fabricator
+	Control         fabapi.ControlNode
+	Nodes           []fabapi.FabNode
 
-	resetOverrides bool
+	setOverrides bool
 }
 
 func (c *ControlUpgrade) Run(ctx context.Context) error {
@@ -308,37 +310,53 @@ func isBroadcomSONiC(sp *wiringapi.SwitchProfileSpec) bool {
 	return sp == nil || sp.NOSType == "" || slices.Contains(fmeta.NOSTypesSONiCBCM, sp.NOSType)
 }
 
-func overridesEmpty(o fabapi.FabOverrides) bool {
+func overridesString(o fabapi.FabOverrides) (string, error) {
 	// Semantic treats nil and empty maps as equal
-	return apiequality.Semantic.DeepEqual(o, fabapi.FabOverrides{})
+	if apiequality.Semantic.DeepEqual(o, fabapi.FabOverrides{}) {
+		return "none", nil
+	}
+
+	data, err := json.Marshal(o)
+	if err != nil {
+		return "", fmt.Errorf("marshaling overrides: %w", err)
+	}
+
+	return string(data), nil
 }
 
-// handleOverrides applies the overrides mode to non-empty spec.overrides, as they'd keep pinning versions after the
-// upgrade. Reset clears them from the versions used by the upgrade here and from the cluster in installFabricator.
+// handleOverrides applies the overrides mode if the Fabricator overrides don't match the installer ones, as only the
+// versions the installer was built with are available. Reset replaces them with the installer ones (none if it has
+// none) for the upgrade here and in the cluster in installFabricator.
 func (c *ControlUpgrade) handleOverrides() error {
-	if overridesEmpty(c.Fab.Spec.Overrides) {
+	if apiequality.Semantic.DeepEqual(c.Fab.Spec.Overrides, c.BundleOverrides) {
 		return nil
 	}
 
-	overrides, err := json.Marshal(c.Fab.Spec.Overrides)
+	overrides, err := overridesString(c.Fab.Spec.Overrides)
 	if err != nil {
-		return fmt.Errorf("marshaling overrides: %w", err)
+		return err
+	}
+	bundle, err := overridesString(c.BundleOverrides)
+	if err != nil {
+		return err
 	}
 
 	switch c.Overrides {
 	case OverridesAccept:
-		slog.Warn("Upgrading with version overrides, they're kept after the upgrade", "overrides", string(overrides))
+		slog.Warn("Upgrading with version overrides not matching the installer, they're kept after the upgrade",
+			"overrides", overrides, "installer", bundle)
 	case OverridesReset:
-		slog.Warn("Resetting version overrides", "overrides", string(overrides))
+		slog.Warn("Resetting version overrides to the installer ones", "overrides", overrides, "installer", bundle)
 
-		c.Fab.Spec.Overrides = fabapi.FabOverrides{}
+		c.Fab.Spec.Overrides = c.BundleOverrides
 		if err := c.Fab.CalculateVersions(fab.Versions); err != nil {
-			return fmt.Errorf("calculating versions without overrides: %w", err)
+			return fmt.Errorf("calculating versions: %w", err)
 		}
-		c.resetOverrides = true
+		c.setOverrides = true
 	case OverridesReject:
-		return fmt.Errorf("fabricator has version overrides %s, use --overrides=%s to keep or --overrides=%s to clear them", //nolint:err113
-			overrides, OverridesAccept, OverridesReset)
+		return fmt.Errorf("fabricator version overrides %s don't match the installer ones (%s), "+ //nolint:err113
+			"use --overrides=%s to keep them or --overrides=%s to reset them to the installer ones",
+			overrides, bundle, OverridesAccept, OverridesReset)
 	default:
 		return fmt.Errorf("unknown overrides mode %q", c.Overrides) //nolint:err113
 	}
@@ -346,11 +364,18 @@ func (c *ControlUpgrade) handleOverrides() error {
 	return nil
 }
 
-// clearOverrides removes spec.overrides from the Fabricator and returns its new generation
-func clearOverrides(ctx context.Context, kube kclient.Client) (int64, error) {
+// replaceOverrides replaces spec.overrides of the Fabricator as a whole and returns its new generation
+func replaceOverrides(ctx context.Context, kube kclient.Client, o fabapi.FabOverrides) (int64, error) {
+	value, err := json.Marshal(o)
+	if err != nil {
+		return 0, fmt.Errorf("marshaling overrides: %w", err)
+	}
+
+	// JSON patch add replaces the existing value, while a merge patch would keep the keys missing in the new one
+	patch := fmt.Appendf(nil, `[{"op":"add","path":"/spec/overrides","value":%s}]`, value)
 	f := &fabapi.Fabricator{Name: comp.FabName, Namespace: comp.FabNamespace}
-	if err := kube.Patch(ctx, f, kclient.RawPatch(ktypes.MergePatchType, []byte(`{"spec":{"overrides":null}}`))); err != nil {
-		return 0, fmt.Errorf("clearing fabricator overrides: %w", err)
+	if err := kube.Patch(ctx, f, kclient.RawPatch(ktypes.JSONPatchType, patch)); err != nil {
+		return 0, fmt.Errorf("setting fabricator overrides: %w", err)
 	}
 
 	return f.Generation, nil
@@ -456,10 +481,10 @@ func (c *ControlUpgrade) installFabricator(ctx context.Context, kube kclient.Cli
 		return fmt.Errorf("enforcing fabricactor install: %w", err)
 	}
 
-	// cleared along with the controller upgrade, the waits below make sure the new controller applied it
+	// set along with the controller upgrade, the waits below make sure the new controller applied them
 	minGen := int64(0)
-	if c.resetOverrides {
-		gen, err := clearOverrides(ctx, kube)
+	if c.setOverrides {
+		gen, err := replaceOverrides(ctx, kube, c.Fab.Spec.Overrides)
 		if err != nil {
 			return err
 		}

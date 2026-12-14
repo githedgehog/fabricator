@@ -25,6 +25,7 @@ import (
 	"github.com/mattn/go-isatty"
 	"github.com/samber/lo"
 	"go.githedgehog.com/fabric/pkg/util/logutil"
+	fabapi "go.githedgehog.com/fabricator/api/fabricator/v1beta1"
 	"go.githedgehog.com/fabricator/pkg/fab"
 	"go.githedgehog.com/fabricator/pkg/fab/comp/flatcar"
 	"go.githedgehog.com/fabricator/pkg/fab/comp/zot"
@@ -207,39 +208,30 @@ func DoUpgrade(ctx context.Context, workDir string, yes, skipChecks bool, overri
 		return fmt.Errorf("hostname mismatch: running on %q while upgrader expects %q", hostname, cfg.Name) //nolint:err113
 	}
 
+	bundled, nodes, err := loadBundledFab(ctx, workDir)
+	if err != nil {
+		return err
+	}
+
 	switch cfg.Type {
 	case TypeControl:
 		if err := (&ControlUpgrade{
-			WorkDir:    workDir,
-			Yes:        yes,
-			SkipChecks: skipChecks,
-			Overrides:  overrides,
+			WorkDir:         workDir,
+			Yes:             yes,
+			SkipChecks:      skipChecks,
+			Overrides:       overrides,
+			BundleOverrides: bundled.Spec.Overrides,
 		}).Run(ctx); err != nil {
 			return fmt.Errorf("running control upgrade: %w", err)
 		}
 	case TypeNode:
-		l := apiutil.NewLoader()
-		fabCfg, err := os.ReadFile(filepath.Join(workDir, FabName))
-		if err != nil {
-			return fmt.Errorf("reading fab config: %w", err)
-		}
-
-		if err := l.LoadAdd(ctx, apiutil.FabricatorGVKs, fabCfg); err != nil {
-			return fmt.Errorf("loading fab config: %w", err)
-		}
-
-		f, _, nodes, err := fab.GetFabAndNodes(ctx, l.GetClient(), fab.GetFabAndNodesOpts{AllowNoControls: true})
-		if err != nil {
-			return fmt.Errorf("getting fabricator and nodes: %w", err)
-		}
-
 		if len(nodes) != 1 {
 			return fmt.Errorf("expected exactly 1 node, got %d", len(nodes)) //nolint:err113
 		}
 
 		if err := (&NodeInstallUpgrade{
 			WorkDir: workDir,
-			Fab:     f,
+			Fab:     bundled,
 			Node:    nodes[0],
 		}).Run(ctx, true); err != nil {
 			return fmt.Errorf("running node upgrade: %w", err)
@@ -253,6 +245,26 @@ func DoUpgrade(ctx context.Context, workDir string, yes, skipChecks bool, overri
 	}
 
 	return nil
+}
+
+// loadBundledFab loads the fab.yaml the installer was built with
+func loadBundledFab(ctx context.Context, workDir string) (fabapi.Fabricator, []fabapi.FabNode, error) {
+	l := apiutil.NewLoader()
+	fabCfg, err := os.ReadFile(filepath.Join(workDir, FabName))
+	if err != nil {
+		return fabapi.Fabricator{}, nil, fmt.Errorf("reading fab config: %w", err)
+	}
+
+	if err := l.LoadAdd(ctx, apiutil.FabricatorGVKs, fabCfg); err != nil {
+		return fabapi.Fabricator{}, nil, fmt.Errorf("loading fab config: %w", err)
+	}
+
+	f, _, nodes, err := fab.GetFabAndNodes(ctx, l.GetClient(), fab.GetFabAndNodesOpts{AllowNoControls: true})
+	if err != nil {
+		return fabapi.Fabricator{}, nil, fmt.Errorf("getting fabricator and nodes: %w", err)
+	}
+
+	return f, nodes, nil
 }
 
 func setupTimesync(ctx context.Context, controlVIP string) error {

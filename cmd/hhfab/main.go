@@ -1380,7 +1380,7 @@ func Run(ctx context.Context) error {
 							},
 							&cli.StringFlag{
 								Name:    FlagNameUpgradeOverrides,
-								Usage:   fmt.Sprintf("what the upgrade does with fabricator spec.overrides if set, one of %v (empty is the upgrader default)", recipe.OverridesModes),
+								Usage:   fmt.Sprintf("what the upgrade does if fabricator spec.overrides don't match the installer ones, one of %v (empty is the upgrader default)", recipe.OverridesModes),
 								EnvVars: []string{"HHFAB_UPGRADE_OVERRIDES"},
 							},
 							&cli.StringFlag{
