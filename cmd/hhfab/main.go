@@ -784,7 +784,7 @@ func Run(ctx context.Context) error {
 					},
 					&cli.StringFlag{
 						Name:    FlagNameOverrides,
-						Usage:   fmt.Sprintf("what to do if the imported config (-c) has spec.overrides, one of %v", hhfab.InitOverridesModes),
+						Usage:   fmt.Sprintf("what to do if the imported config (-c) has spec.overrides, one of %v", recipe.OverridesModes),
 						EnvVars: []string{"HHFAB_OVERRIDES"},
 						Value:   string(recipe.OverridesReject),
 					},
