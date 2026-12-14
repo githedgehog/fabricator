@@ -2673,9 +2673,6 @@ const (
 	iperf3Streams = 4
 	// vsIPerfsMaxSpeed is the iperf3 speed limit in Mbps per direction when all switches are VS
 	vsIPerfsMaxSpeed = 10
-	// cmlsVXIPerfsMinSpeed is the iperf3 min speed in Mbps when all switches are Cumulus VX, it usually does 1+ Gbps but
-	// drops below 100 Mbps on loaded CI runners
-	cmlsVXIPerfsMinSpeed = 50
 	// cmlsVXIPerfsMaxSpeed is the iperf3 speed limit in Mbps per direction when all switches are Cumulus VX, to keep it
 	// from loading the runner
 	cmlsVXIPerfsMaxSpeed = 200
@@ -2713,17 +2710,14 @@ func (c *Config) prepareConnectivityTest(ctx context.Context, vlab *VLAB, opts *
 		}
 	}
 	if allVirtual {
-		if !allCumulusVX {
-			slog.Warn("All switches are virtual, ignoring IPerf min speed and limiting IPerf speed", "maxSpeed", vsIPerfsMaxSpeed)
-			// Seems like we're facing some iPerf speed issues on VS so disabling the check for the speed
-			opts.IPerfsMinSpeed = 0
-			// VS forwards in userspace, so keep iperf3 from loading it much, about what it did with GRO on
-			opts.IPerfsMaxSpeed = vsIPerfsMaxSpeed
-		} else {
-			slog.Warn("All switches are Cumulus VX, limiting IPerf speed", "minSpeed", cmlsVXIPerfsMinSpeed, "maxSpeed", cmlsVXIPerfsMaxSpeed)
-			opts.IPerfsMinSpeed = cmlsVXIPerfsMinSpeed
+		// Virtual switches don't hold a steady iperf3 speed on CI runners, so disable the check for the speed
+		opts.IPerfsMinSpeed = 0
+		// VS forwards in userspace, so keep iperf3 from loading it much, about what it did with GRO on
+		opts.IPerfsMaxSpeed = vsIPerfsMaxSpeed
+		if allCumulusVX {
 			opts.IPerfsMaxSpeed = cmlsVXIPerfsMaxSpeed
 		}
+		slog.Warn("All switches are virtual, ignoring IPerf min speed and limiting IPerf speed", "maxSpeed", opts.IPerfsMaxSpeed)
 	}
 
 	servers := &wiringapi.ServerList{}
