@@ -862,6 +862,10 @@ func (conn *Connection) Validate(ctx context.Context, kube kclient.Reader, fabri
 			}
 			switchObjs[switchName] = sw
 
+			if conn.Spec.StaticExternal != nil && sw.Spec.Role.IsSpine() {
+				return nil, fmt.Errorf("static external connection isn't supported on spine %s", switchName) //nolint:err113
+			}
+
 			if conn.Spec.ESLAG != nil {
 				if sw.Spec.Redundancy.Group != "" {
 					if rGroup != "" && rGroup != sw.Spec.Redundancy.Group {
@@ -884,6 +888,14 @@ func (conn *Connection) Validate(ctx context.Context, kube kclient.Reader, fabri
 			}
 			if err != nil {
 				return nil, errors.Wrapf(err, "failed to get switch profile %s", sw.Spec.Profile) // TODO replace with some internal error to not expose to the user
+			}
+
+			nos, err := meta.GetNOSFeatures(sp.Spec.NOSType)
+			if err != nil {
+				return nil, fmt.Errorf("switch profile %s: %w", sw.Spec.Profile, err)
+			}
+			if conn.Spec.Mesh != nil && !nos.ConnectionMesh {
+				return nil, fmt.Errorf("mesh connection isn't supported on switch %s with NOS %s", switchName, sp.Spec.NOSType) //nolint:err113
 			}
 
 			allowedPorts, err := sp.Spec.GetAPI2NOSPortsFor(&sw.Spec)

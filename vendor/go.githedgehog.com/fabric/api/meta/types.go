@@ -17,6 +17,7 @@ package meta
 import (
 	"cmp"
 	"context"
+	"encoding/hex"
 	"fmt"
 	"net"
 	"net/netip"
@@ -356,6 +357,14 @@ func (cfg *FabricConfig) Init(extraValidators ExtraValidators) (*FabricConfig, e
 		if len(cfg.ESLAGESIPrefix) != 12 {
 			return nil, errors.Errorf("config: eslagESIPrefix should be a valid 12 hex long prefix, e.g. '00:f2:00:00:'")
 		}
+		esiPrefix, err := hex.DecodeString(strings.ReplaceAll(cfg.ESLAGESIPrefix, ":", ""))
+		if err != nil || len(esiPrefix) != 4 {
+			return nil, fmt.Errorf("config: eslagESIPrefix %q isn't 4 hex bytes, e.g. '00:f2:00:00:'", cfg.ESLAGESIPrefix) //nolint:err113
+		}
+		// the Cumulus agent builds a type-0 ESI from it
+		if cfg.IncludeCumulus && esiPrefix[0] != 0 {
+			return nil, fmt.Errorf("config: eslagESIPrefix %q must start with 00 with Cumulus included", cfg.ESLAGESIPrefix) //nolint:err113
+		}
 	}
 
 	if err := cfg.AlloyTargets.Validate(); err != nil {
@@ -402,6 +411,17 @@ func (cfg *FabricConfig) Init(extraValidators ExtraValidators) (*FabricConfig, e
 		// routes from externals carry baseVPCCommunity, and would pass as a gateway's
 		if commStr == cfg.BaseVPCCommunity {
 			return nil, fmt.Errorf("config: gatewayCommunity community %s is the same as baseVPCCommunity", commStr) //nolint:err113
+		}
+	}
+	// the switches aren't known yet, so it has to fit every NOS the fabric may have
+	for _, nosType := range NOSTypes {
+		if !cfg.IncludeCumulus && slices.Contains(NOSTypesCumulus, nosType) {
+			continue
+		}
+		maxComms := nosFeatures[nosType].GatewayMaxCommunities
+		if maxComms > 0 && len(cfg.GatewayCommunities) > maxComms {
+			return nil, fmt.Errorf("config: gatewayCommunities: %d is more than the %d supported on %s switches", //nolint:err113
+				len(cfg.GatewayCommunities), maxComms, nosType)
 		}
 	}
 
