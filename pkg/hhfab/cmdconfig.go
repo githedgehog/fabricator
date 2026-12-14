@@ -159,24 +159,6 @@ func Init(ctx context.Context, c InitConfig) error {
 		}
 	}
 
-	regConf := RegistryConfig{
-		Repo:   c.Repo,
-		Prefix: c.Prefix,
-	}
-
-	if c.Repo != DefaultRepo || c.Prefix != DefaultPrefix {
-		slog.Info("Using custom registry config", "repo", c.Repo, "prefix", c.Prefix)
-	}
-
-	regConfData, err := kyaml.Marshal(regConf)
-	if err != nil {
-		return fmt.Errorf("marshalling registry config: %w", err)
-	}
-
-	if err := os.WriteFile(filepath.Join(c.WorkDir, RegistryConfigFile), regConfData, 0o600); err != nil {
-		return fmt.Errorf("writing registry config: %w", err)
-	}
-
 	var fabCfgData []byte
 	tmplData := TemplateData{Values: values, Version: version.Version, Release: fab.Release}
 	if c.ImportConfig != "" {
@@ -223,6 +205,25 @@ func Init(ctx context.Context, c InitConfig) error {
 		tmplData.setNodes(controls, nodes)
 
 		slog.Info("Generated initial config")
+	}
+
+	// written only once the config is imported or generated, so a failed init doesn't change the work dir
+	regConf := RegistryConfig{
+		Repo:   c.Repo,
+		Prefix: c.Prefix,
+	}
+
+	if c.Repo != DefaultRepo || c.Prefix != DefaultPrefix {
+		slog.Info("Using custom registry config", "repo", c.Repo, "prefix", c.Prefix)
+	}
+
+	regConfData, err := kyaml.Marshal(regConf)
+	if err != nil {
+		return fmt.Errorf("marshalling registry config: %w", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(c.WorkDir, RegistryConfigFile), regConfData, 0o600); err != nil {
+		return fmt.Errorf("writing registry config: %w", err)
 	}
 
 	if err := os.WriteFile(filepath.Join(c.WorkDir, FabConfigFile), fabCfgData, 0o600); err != nil { // the user picks the workdir
