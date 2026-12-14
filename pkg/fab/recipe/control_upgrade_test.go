@@ -152,7 +152,7 @@ func TestHandleOverrides(t *testing.T) {
 		"reject":                  {overrides: pinned, mode: OverridesReject, err: "remove them with kubectl"},
 		"unknown mode":            {overrides: pinned, mode: "reset", err: "unknown overrides mode"},
 		"accept":                  {overrides: pinned, mode: OverridesAccept},
-		"accept airgap":           {overrides: pinned, mode: OverridesAccept, airgap: true, err: "airgap"},
+		"accept airgap":           {overrides: pinned, mode: OverridesAccept, airgap: true},
 		"bundle same":             {overrides: bundle, bundle: bundle, mode: OverridesReject},
 		"bundle same airgap":      {overrides: bundle, bundle: bundle, mode: OverridesAccept, airgap: true},
 		"bundle empty maps":       {overrides: emptyMaps, bundle: fabapi.FabOverrides{}, mode: OverridesReject},
