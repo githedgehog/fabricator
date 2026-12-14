@@ -112,6 +112,10 @@ func (c *ControlUpgrade) Run(ctx context.Context) error {
 		return fmt.Errorf("retrying getting fabricator and control nodes: %w", err)
 	}
 
+	if err := c.handleOverrides(); err != nil {
+		return fmt.Errorf("checking overrides: %w", err)
+	}
+
 	if err := waitKube(ctx, kube, c.Control.Name, "",
 		&comp.Node{}, func(obj *comp.Node) (bool, error) {
 			for _, cond := range obj.Status.Conditions {
@@ -129,10 +133,6 @@ func (c *ControlUpgrade) Run(ctx context.Context) error {
 		if err := c.checkUpgradeConstraints(ctx, kube); err != nil {
 			return fmt.Errorf("checking upgrade constraints: %w", err)
 		}
-	}
-
-	if err := c.handleOverrides(); err != nil {
-		return err
 	}
 
 	c.Fab.Status.IsBootstrap = false
