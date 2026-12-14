@@ -111,6 +111,7 @@ type VLABRunOpts struct {
 	ServersRestricted        bool
 	BuildMode                recipe.BuildMode
 	AutoUpgrade              bool
+	UpgradeOverrides         recipe.OverridesMode
 	FailFast                 bool
 	OnReady                  []OnReady
 	OOBMgmtIface             string
@@ -1327,6 +1328,9 @@ func (c *Config) vmPostProcess(ctx context.Context, vlab *VLAB, d *artificer.Dow
 				slog.Info("Running node "+mode, "vm", vm.Name, "type", vm.Type)
 				installName := fullName + recipe.Separator + recipe.InstallSuffix
 				installCmd := fmt.Sprintf("cd %s && sudo ./%s "+mode, installName, recipe.RecipeBin)
+				if opts.AutoUpgrade && opts.UpgradeOverrides != "" {
+					installCmd += " --overrides=" + string(opts.UpgradeOverrides)
+				}
 				if slog.Default().Enabled(ctx, slog.LevelDebug) {
 					installCmd += " -v"
 				}

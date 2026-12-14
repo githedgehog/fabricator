@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	fabapi "go.githedgehog.com/fabricator/api/fabricator/v1beta1"
@@ -84,6 +85,15 @@ func VLABUp(ctx context.Context, workDir, cacheDir string, extraCacheDirs []stri
 
 	if opts.AutoUpgrade && opts.ReCreate {
 		return fmt.Errorf("--upgrade and --recreate (-f) are mutually exclusive: upgrade requires existing VMs") //nolint:err113
+	}
+
+	if opts.UpgradeOverrides != "" {
+		if !opts.AutoUpgrade {
+			return fmt.Errorf("--upgrade-overrides requires --upgrade") //nolint:err113
+		}
+		if !slices.Contains(recipe.OverridesModes, opts.UpgradeOverrides) {
+			return fmt.Errorf("invalid --upgrade-overrides %q, expected one of %v", opts.UpgradeOverrides, recipe.OverridesModes) //nolint:err113
+		}
 	}
 
 	var err error
