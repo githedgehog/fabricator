@@ -147,7 +147,7 @@ func Run(ctx context.Context) error {
 	overrides := string(recipe.OverridesReject)
 	overridesFlag := &cli.StringFlag{
 		Name:        "overrides",
-		Usage:       fmt.Sprintf("what to do if fabricator spec.overrides don't match the installer ones, one of %v (reset sets them to the installer ones)", recipe.OverridesModes),
+		Usage:       fmt.Sprintf("what to do if fabricator spec.overrides don't match the installer ones, one of %v", recipe.OverridesModes),
 		EnvVars:     []string{"HHFAB_OVERRIDES"},
 		Value:       overrides,
 		Destination: &overrides,

@@ -43,7 +43,6 @@ import (
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	kapierrors "k8s.io/apimachinery/pkg/api/errors"
 	kmetav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	ktypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/util/retry"
 	kclient "sigs.k8s.io/controller-runtime/pkg/client"
@@ -55,10 +54,9 @@ type OverridesMode string
 const (
 	OverridesReject OverridesMode = "reject"
 	OverridesAccept OverridesMode = "accept"
-	OverridesReset  OverridesMode = "reset"
 )
 
-var OverridesModes = []OverridesMode{OverridesReject, OverridesAccept, OverridesReset}
+var OverridesModes = []OverridesMode{OverridesReject, OverridesAccept}
 
 type ControlUpgrade struct {
 	WorkDir    string
@@ -70,8 +68,6 @@ type ControlUpgrade struct {
 	Fab             fabapi.Fabricator
 	Control         fabapi.ControlNode
 	Nodes           []fabapi.FabNode
-
-	setOverrides bool
 }
 
 func (c *ControlUpgrade) Run(ctx context.Context) error {
@@ -310,10 +306,12 @@ func isBroadcomSONiC(sp *wiringapi.SwitchProfileSpec) bool {
 	return sp == nil || sp.NOSType == "" || slices.Contains(fmeta.NOSTypesSONiCBCM, sp.NOSType)
 }
 
+const overridesNone = "none"
+
 func overridesString(o fabapi.FabOverrides) (string, error) {
 	// Semantic treats nil and empty maps as equal
 	if apiequality.Semantic.DeepEqual(o, fabapi.FabOverrides{}) {
-		return "none", nil
+		return overridesNone, nil
 	}
 
 	data, err := json.Marshal(o)
@@ -325,8 +323,8 @@ func overridesString(o fabapi.FabOverrides) (string, error) {
 }
 
 // handleOverrides applies the overrides mode if the Fabricator overrides don't match the installer ones, as only the
-// versions the installer was built with are available. Reset replaces them with the installer ones (none if it has
-// none) for the upgrade here and in the cluster in installFabricator.
+// versions the installer was built with are available. Making them match is left to the user, as changing them while
+// the fabricator-ctrl is being upgraded races with the old one.
 func (c *ControlUpgrade) handleOverrides() error {
 	if apiequality.Semantic.DeepEqual(c.Fab.Spec.Overrides, c.BundleOverrides) {
 		return nil
@@ -343,42 +341,28 @@ func (c *ControlUpgrade) handleOverrides() error {
 
 	switch c.Overrides {
 	case OverridesAccept:
+		if c.Fab.Spec.Config.Registry.IsAirgap() {
+			return fmt.Errorf("fabricator version overrides %s don't match the installer ones (%s) and can't be kept "+ //nolint:err113
+				"in airgap mode as the installer doesn't have their artifacts", overrides, bundle)
+		}
+
 		slog.Warn("Upgrading with version overrides not matching the installer, they're kept after the upgrade",
 			"overrides", overrides, "installer", bundle)
-	case OverridesReset:
-		slog.Warn("Resetting version overrides to the installer ones", "overrides", overrides, "installer", bundle)
-
-		c.Fab.Spec.Overrides = c.BundleOverrides
-		if err := c.Fab.CalculateVersions(fab.Versions); err != nil {
-			return fmt.Errorf("calculating versions: %w", err)
-		}
-		c.setOverrides = true
 	case OverridesReject:
+		fix := fmt.Sprintf("remove them with kubectl -n %s patch fab/%s --type=json -p '[{\"op\":\"remove\",\"path\":\"/spec/overrides\"}]'",
+			comp.FabNamespace, comp.FabName)
+		if bundle != overridesNone {
+			fix = fmt.Sprintf("set spec.overrides of fab/%s in the %s namespace to the installer ones", comp.FabName, comp.FabNamespace)
+		}
+
 		return fmt.Errorf("fabricator version overrides %s don't match the installer ones (%s), "+ //nolint:err113
-			"use --overrides=%s to keep them or --overrides=%s to reset them to the installer ones",
-			overrides, bundle, OverridesAccept, OverridesReset)
+			"%s, wait for the fabricator to be ready and re-run the upgrade, or use --overrides=%s to keep them",
+			overrides, bundle, fix, OverridesAccept)
 	default:
 		return fmt.Errorf("unknown overrides mode %q", c.Overrides) //nolint:err113
 	}
 
 	return nil
-}
-
-// replaceOverrides replaces spec.overrides of the Fabricator as a whole and returns its new generation
-func replaceOverrides(ctx context.Context, kube kclient.Client, o fabapi.FabOverrides) (int64, error) {
-	value, err := json.Marshal(o)
-	if err != nil {
-		return 0, fmt.Errorf("marshaling overrides: %w", err)
-	}
-
-	// JSON patch add replaces the existing value, while a merge patch would keep the keys missing in the new one
-	patch := fmt.Appendf(nil, `[{"op":"add","path":"/spec/overrides","value":%s}]`, value)
-	f := &fabapi.Fabricator{Name: comp.FabName, Namespace: comp.FabNamespace}
-	if err := kube.Patch(ctx, f, kclient.RawPatch(ktypes.JSONPatchType, patch)); err != nil {
-		return 0, fmt.Errorf("setting fabricator overrides: %w", err)
-	}
-
-	return f.Generation, nil
 }
 
 func (c *ControlUpgrade) uploadAirgap(ctx context.Context, username, password string) error {
@@ -481,16 +465,6 @@ func (c *ControlUpgrade) installFabricator(ctx context.Context, kube kclient.Cli
 		return fmt.Errorf("enforcing fabricactor install: %w", err)
 	}
 
-	// set along with the controller upgrade, the waits below make sure the new controller applied them
-	minGen := int64(0)
-	if c.setOverrides {
-		gen, err := replaceOverrides(ctx, kube, c.Fab.Spec.Overrides)
-		if err != nil {
-			return err
-		}
-		minGen = gen
-	}
-
 	repo, err := comp.ImageURL(c.Fab, f8r.CtrlRef)
 	if err != nil {
 		return fmt.Errorf("getting image URL for %q: %w", f8r.CtrlRef, err)
@@ -544,7 +518,7 @@ func (c *ControlUpgrade) installFabricator(ctx context.Context, kube kclient.Cli
 	if err := waitKube(ctx, kube, comp.FabName, comp.FabNamespace,
 		&fabapi.Fabricator{}, func(obj *fabapi.Fabricator) (bool, error) {
 			for _, cond := range obj.Status.Conditions {
-				if obj.Status.LastAppliedController != version || obj.Status.LastAppliedGen < minGen {
+				if obj.Status.LastAppliedController != version {
 					return false, nil
 				}
 				if cond.Type == fabapi.ConditionApplied && cond.Status == kmetav1.ConditionTrue {
@@ -562,7 +536,7 @@ func (c *ControlUpgrade) installFabricator(ctx context.Context, kube kclient.Cli
 	if err := waitKube(ctx, kube, comp.FabName, comp.FabNamespace,
 		&fabapi.Fabricator{}, func(obj *fabapi.Fabricator) (bool, error) {
 			for _, cond := range obj.Status.Conditions {
-				if obj.Status.LastAppliedController != version || obj.Status.LastAppliedGen < minGen {
+				if obj.Status.LastAppliedController != version {
 					return false, nil
 				}
 				if time.Since(obj.Status.LastStatusCheck.Time) > 2*time.Minute {

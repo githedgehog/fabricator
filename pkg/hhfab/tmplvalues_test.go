@@ -619,7 +619,7 @@ func TestInitImportOverrides(t *testing.T) {
 		"default": {err: "remove spec.overrides"},
 		"reject":  {mode: recipe.OverridesReject, err: "remove spec.overrides"},
 		"accept":  {mode: recipe.OverridesAccept},
-		"reset":   {mode: recipe.OverridesReset, err: "invalid overrides mode"},
+		"unknown": {mode: "reset", err: "invalid overrides mode"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

@@ -141,8 +141,8 @@ func Init(ctx context.Context, c InitConfig) error {
 	if c.Overrides == "" {
 		c.Overrides = recipe.OverridesReject
 	}
-	if !slices.Contains(InitOverridesModes, c.Overrides) {
-		return fmt.Errorf("invalid overrides mode %q, expected one of %v", c.Overrides, InitOverridesModes) //nolint:err113
+	if !slices.Contains(recipe.OverridesModes, c.Overrides) {
+		return fmt.Errorf("invalid overrides mode %q, expected one of %v", c.Overrides, recipe.OverridesModes) //nolint:err113
 	}
 
 	_, err = os.Stat(filepath.Join(c.WorkDir, FabConfigFile))
@@ -296,9 +296,6 @@ func importConfig(ctx context.Context, source string, values map[string]any) ([]
 	return data, tmplData, nil
 }
 
-// InitOverridesModes are the overrides modes init supports, the overrides are removed from the config by hand
-var InitOverridesModes = []recipe.OverridesMode{recipe.OverridesReject, recipe.OverridesAccept}
-
 // checkImportOverrides applies the overrides mode to the imported config, as its spec.overrides would pin versions
 // instead of using the ones of this hhfab
 func checkImportOverrides(mode recipe.OverridesMode, f fabapi.Fabricator) error {
@@ -312,7 +309,7 @@ func checkImportOverrides(mode recipe.OverridesMode, f fabapi.Fabricator) error 
 		return fmt.Errorf("marshaling overrides: %w", err)
 	}
 
-	switch mode { //nolint:exhaustive
+	switch mode {
 	case recipe.OverridesAccept:
 		slog.Warn("Importing config with version overrides, they're kept", "overrides", string(overrides))
 	case recipe.OverridesReject:
