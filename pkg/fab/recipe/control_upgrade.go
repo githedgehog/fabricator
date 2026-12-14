@@ -314,9 +314,7 @@ func overridesEmpty(o fabapi.FabOverrides) bool {
 }
 
 // handleOverrides applies the overrides mode to non-empty spec.overrides, as they'd keep pinning versions after the
-// upgrade. Reset clears them from the versions used by the upgrade here and from the cluster in installFabricator,
-// once the new fabricator-ctrl is up. Its first reconcile still sees the overrides, so pinned fabricator versions
-// would make it roll itself back and can't be reset this way.
+// upgrade. Reset clears them from the versions used by the upgrade here and from the cluster in installFabricator.
 func (c *ControlUpgrade) handleOverrides() error {
 	if overridesEmpty(c.Fab.Spec.Overrides) {
 		return nil
@@ -331,11 +329,6 @@ func (c *ControlUpgrade) handleOverrides() error {
 	case OverridesAccept:
 		slog.Warn("Upgrading with version overrides, they're kept after the upgrade", "overrides", string(overrides))
 	case OverridesReset:
-		if c.Fab.Spec.Overrides.Versions.Fabricator != (fabapi.FabricatorVersions{}) {
-			return fmt.Errorf("fabricator versions are overridden %s, they can't be reset during the upgrade, "+ //nolint:err113
-				"remove spec.overrides.versions.fabricator from fab/default in the fab namespace first", overrides)
-		}
-
 		slog.Warn("Resetting version overrides", "overrides", string(overrides))
 
 		c.Fab.Spec.Overrides = fabapi.FabOverrides{}
@@ -463,6 +456,16 @@ func (c *ControlUpgrade) installFabricator(ctx context.Context, kube kclient.Cli
 		return fmt.Errorf("enforcing fabricactor install: %w", err)
 	}
 
+	// cleared along with the controller upgrade, the waits below make sure the new controller applied it
+	minGen := int64(0)
+	if c.resetOverrides {
+		gen, err := clearOverrides(ctx, kube)
+		if err != nil {
+			return err
+		}
+		minGen = gen
+	}
+
 	repo, err := comp.ImageURL(c.Fab, f8r.CtrlRef)
 	if err != nil {
 		return fmt.Errorf("getting image URL for %q: %w", f8r.CtrlRef, err)
@@ -492,16 +495,6 @@ func (c *ControlUpgrade) installFabricator(ctx context.Context, kube kclient.Cli
 			return false, nil
 		}); err != nil {
 		return fmt.Errorf("waiting for fabricator-ctrl ready: %w", err)
-	}
-
-	// cleared only once the new controller is up, as the old one would roll its own chart back to its defaults
-	minGen := int64(0)
-	if c.resetOverrides {
-		gen, err := clearOverrides(ctx, kube)
-		if err != nil {
-			return err
-		}
-		minGen = gen
 	}
 
 	// TODO remove if it'll be managed by control agent?

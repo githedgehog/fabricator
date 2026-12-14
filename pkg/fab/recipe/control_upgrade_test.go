@@ -155,7 +155,7 @@ func TestHandleOverrides(t *testing.T) {
 		"reset fabricator pinned": {
 			overrides: fabapi.FabOverrides{Versions: fabapi.Versions{Fabricator: fabapi.FabricatorVersions{Controller: "v0.0.1"}}},
 			mode:      OverridesReset,
-			err:       "can't be reset",
+			reset:     true,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -176,6 +176,7 @@ func TestHandleOverrides(t *testing.T) {
 			if test.reset {
 				require.True(t, overridesEmpty(c.Fab.Spec.Overrides))
 				require.Equal(t, fab.Versions.Fabric.Agent, c.Fab.Status.Versions.Fabric.Agent, "versions must be recalculated")
+				require.Equal(t, fab.Versions.Fabricator.Controller, c.Fab.Status.Versions.Fabricator.Controller, "versions must be recalculated")
 			} else if test.mode == OverridesAccept {
 				require.Equal(t, test.overrides.Versions.Fabric.Agent, c.Fab.Status.Versions.Fabric.Agent)
 			}
