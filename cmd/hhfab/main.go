@@ -78,6 +78,7 @@ const (
 	FlagNameBuildGateways         = "build-gateways"
 	FlagNameObservabilityTargets  = "o11y-targets"
 	FlagNameAutoUpgrade           = "auto-upgrade"
+	FlagNameUpgradeOverrides      = "upgrade-overrides"
 	FlagNameHW                    = "hw"
 	FlagNameHWSwitches            = "hw-switches"
 	FlagNameHWNodes               = "hw-nodes"
@@ -1378,6 +1379,11 @@ func Run(ctx context.Context) error {
 								Value:   false,
 							},
 							&cli.StringFlag{
+								Name:    FlagNameUpgradeOverrides,
+								Usage:   fmt.Sprintf("what the upgrade does with fabricator spec.overrides if set, one of %v (empty is the upgrader default)", recipe.OverridesModes),
+								EnvVars: []string{"HHFAB_UPGRADE_OVERRIDES"},
+							},
+							&cli.StringFlag{
 								Name:    FlagNameHWSwitches,
 								Usage:   "hardware switches over PDU: " + hwModesUsage,
 								EnvVars: []string{hhfab.VLABEnvHWSwitches},
@@ -1564,6 +1570,7 @@ func Run(ctx context.Context) error {
 									ServersRestricted:        c.Bool(FlagNameServersRestricted),
 									BuildMode:                recipe.BuildMode(c.String(FlagNameBuildMode)),
 									AutoUpgrade:              c.Bool(FlagNameAutoUpgrade),
+									UpgradeOverrides:         recipe.OverridesMode(c.String(FlagNameUpgradeOverrides)),
 									FailFast:                 c.Bool(FlagNameFailFast),
 									PauseOnFailure:           c.Bool(FlagPauseOnFailure),
 									OnReady:                  onReady,
