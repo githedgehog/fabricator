@@ -47,6 +47,7 @@ const (
 	FlagNameWiring                = "wiring"
 	FlagNameValues                = "values"
 	FlagNameSet                   = "set"
+	FlagNameOverrides             = "overrides"
 	FlagNameImportHostUpstream    = "import-host-upstream"
 	FlagCatGenConfig              = "Generate initial config (ignored with -c, template that config instead):"
 	FlagNameDefaultPasswordHash   = "default-password-hash"
@@ -782,6 +783,12 @@ func Run(ctx context.Context) error {
 						EnvVars: []string{"HHFAB_SET"},
 					},
 					&cli.StringFlag{
+						Name:    FlagNameOverrides,
+						Usage:   fmt.Sprintf("what to do if the imported config (-c) has spec.overrides, one of %v", hhfab.InitOverridesModes),
+						EnvVars: []string{"HHFAB_OVERRIDES"},
+						Value:   string(recipe.OverridesReject),
+					},
+					&cli.StringFlag{
 						Category: FlagCatGenConfig,
 						Name:     FlagNameFabricMode,
 						Aliases:  []string{"mode", "m"},
@@ -948,6 +955,7 @@ func Run(ctx context.Context) error {
 						Wiring:                c.StringSlice(FlagNameWiring),
 						Values:                c.StringSlice(FlagNameValues),
 						Set:                   c.StringSlice(FlagNameSet),
+						Overrides:             recipe.OverridesMode(c.String(FlagNameOverrides)),
 						ImportHostUpstream:    c.Bool(FlagNameImportHostUpstream),
 						FabricMode:            meta.FabricMode(c.String(FlagNameFabricMode)),
 						TLSSAN:                c.StringSlice(FlagNameTLSSAN),

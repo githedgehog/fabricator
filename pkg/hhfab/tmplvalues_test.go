@@ -13,6 +13,7 @@ import (
 	"go.githedgehog.com/fabric/api/meta"
 	fabapi "go.githedgehog.com/fabricator/api/fabricator/v1beta1"
 	"go.githedgehog.com/fabricator/pkg/fab"
+	"go.githedgehog.com/fabricator/pkg/fab/recipe"
 	"go.githedgehog.com/fabricator/pkg/util/apiutil"
 )
 
@@ -598,6 +599,54 @@ func TestInitValuesWithoutImport(t *testing.T) {
 	require.ErrorContains(t, err, "--values and --set")
 	require.NoFileExists(t, filepath.Join(dir, FabConfigFile))
 	require.NoFileExists(t, filepath.Join(dir, RegistryConfigFile))
+}
+
+func TestInitImportOverrides(t *testing.T) {
+	t.Parallel()
+
+	cfg := strings.Replace(devConfig(t), "spec:\n  config:\n", `spec:
+  overrides:
+    versions:
+      fabric:
+        api: v9.9.9
+  config:
+`, 1)
+
+	for name, test := range map[string]struct {
+		mode recipe.OverridesMode
+		err  string
+	}{
+		"default": {err: "remove spec.overrides"},
+		"reject":  {mode: recipe.OverridesReject, err: "remove spec.overrides"},
+		"accept":  {mode: recipe.OverridesAccept},
+		"reset":   {mode: recipe.OverridesReset, err: "invalid overrides mode"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			source := filepath.Join(dir, "import.yaml")
+			require.NoError(t, os.WriteFile(source, []byte(cfg), 0o600))
+
+			err := Init(t.Context(), InitConfig{
+				WorkDir:      dir,
+				CacheDir:     filepath.Join(dir, "cache"),
+				ImportConfig: source,
+				Overrides:    test.mode,
+			})
+			if test.err != "" {
+				require.ErrorContains(t, err, test.err)
+				require.NoFileExists(t, filepath.Join(dir, FabConfigFile))
+
+				return
+			}
+			require.NoError(t, err)
+
+			data, err := os.ReadFile(filepath.Join(dir, FabConfigFile))
+			require.NoError(t, err)
+			require.Equal(t, cfg, string(data), "accepted overrides are kept")
+		})
+	}
 }
 
 func TestImportFabricGatewayRejectsBadExtension(t *testing.T) {
