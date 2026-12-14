@@ -637,6 +637,7 @@ func TestInitImportOverrides(t *testing.T) {
 			if test.err != "" {
 				require.ErrorContains(t, err, test.err)
 				require.NoFileExists(t, filepath.Join(dir, FabConfigFile))
+				require.NoFileExists(t, filepath.Join(dir, RegistryConfigFile))
 
 				return
 			}
