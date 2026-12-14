@@ -341,11 +341,6 @@ func (c *ControlUpgrade) handleOverrides() error {
 
 	switch c.Overrides {
 	case OverridesAccept:
-		if c.Fab.Spec.Config.Registry.IsAirgap() {
-			return fmt.Errorf("fabricator version overrides %s don't match the installer ones (%s) and can't be kept "+ //nolint:err113
-				"in airgap mode as the installer doesn't have their artifacts", overrides, bundle)
-		}
-
 		slog.Warn("Upgrading with version overrides not matching the installer, they're kept after the upgrade",
 			"overrides", overrides, "installer", bundle)
 	case OverridesReject:
