@@ -5,19 +5,23 @@ package hhfab
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 
 	fabapi "go.githedgehog.com/fabricator/api/fabricator/v1beta1"
 	"go.githedgehog.com/fabricator/pkg/fab"
+	"go.githedgehog.com/fabricator/pkg/fab/recipe"
 	"go.githedgehog.com/fabricator/pkg/util/apiutil"
 	"go.githedgehog.com/fabricator/pkg/util/tmplutil"
 	"go.githedgehog.com/fabricator/pkg/version"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"oras.land/oras-go/v2/registry/remote/credentials"
 	kclient "sigs.k8s.io/controller-runtime/pkg/client"
 	kyaml "sigs.k8s.io/yaml"
@@ -114,6 +118,7 @@ type InitConfig struct {
 	Wiring             []string
 	Values             []string
 	Set                []string
+	Overrides          recipe.OverridesMode
 	ImportHostUpstream bool
 	fab.InitConfigInput
 }
@@ -131,6 +136,13 @@ func Init(ctx context.Context, c InitConfig) error {
 
 	if (len(c.Values) > 0 || len(c.Set) > 0) && c.ImportConfig == "" && len(c.Wiring) == 0 {
 		return fmt.Errorf("--values and --set only render the config (-c) and wiring (-w) being imported, but none is passed") //nolint:err113
+	}
+
+	if c.Overrides == "" {
+		c.Overrides = recipe.OverridesReject
+	}
+	if !slices.Contains(InitOverridesModes, c.Overrides) {
+		return fmt.Errorf("invalid overrides mode %q, expected one of %v", c.Overrides, InitOverridesModes) //nolint:err113
 	}
 
 	_, err = os.Stat(filepath.Join(c.WorkDir, FabConfigFile))
@@ -171,6 +183,10 @@ func Init(ctx context.Context, c InitConfig) error {
 		fabCfgData, tmplData, err = importConfig(ctx, c.ImportConfig, values)
 		if err != nil {
 			return err
+		}
+
+		if err := checkImportOverrides(c.Overrides, tmplData.Fab); err != nil {
+			return fmt.Errorf("importing config %q: %w", c.ImportConfig, err)
 		}
 
 		slog.Info("Imported config", "source", c.ImportConfig)
@@ -278,6 +294,35 @@ func importConfig(ctx context.Context, source string, values map[string]any) ([]
 	tmplData.setNodes(controls, nodes)
 
 	return data, tmplData, nil
+}
+
+// InitOverridesModes are the overrides modes init supports, the overrides are removed from the config by hand
+var InitOverridesModes = []recipe.OverridesMode{recipe.OverridesReject, recipe.OverridesAccept}
+
+// checkImportOverrides applies the overrides mode to the imported config, as its spec.overrides would pin versions
+// instead of using the ones of this hhfab
+func checkImportOverrides(mode recipe.OverridesMode, f fabapi.Fabricator) error {
+	// Semantic treats nil and empty maps as equal
+	if apiequality.Semantic.DeepEqual(f.Spec.Overrides, fabapi.FabOverrides{}) {
+		return nil
+	}
+
+	overrides, err := json.Marshal(f.Spec.Overrides)
+	if err != nil {
+		return fmt.Errorf("marshaling overrides: %w", err)
+	}
+
+	switch mode { //nolint:exhaustive
+	case recipe.OverridesAccept:
+		slog.Warn("Importing config with version overrides, they're kept", "overrides", string(overrides))
+	case recipe.OverridesReject:
+		return fmt.Errorf("config has version overrides %s, remove spec.overrides from it to use the versions of this hhfab "+ //nolint:err113
+			"or use --overrides=%s to keep them", overrides, recipe.OverridesAccept)
+	default:
+		return fmt.Errorf("unsupported overrides mode %q", mode) //nolint:err113
+	}
+
+	return nil
 }
 
 // renderTemplate renders the imported config or wiring file, plain YAML without any actions
