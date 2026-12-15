@@ -23,7 +23,7 @@ const (
 	FabricVersion = meta.Version("v0.148.2")
 
 	// Gateway Dataplane version (including WASM validator and FRR)
-	DataplaneVersion = meta.Version("v0.41.0")
+	DataplaneVersion = meta.Version("v0.41.1")
 
 	// Broadcom Enterprise SONiC version (including all flavors)
 	BCMSONiCVersion = meta.Version("v4.5.2")
