@@ -92,6 +92,18 @@ func (p *HelmChartInflationGeneratorPlugin) validateArgs() (err error) {
 		return fmt.Errorf("chart name cannot be empty")
 	}
 
+	// ReleaseName and Name are passed to helm as bare positional arguments
+	// (see AsHelmArgs and pullCommand). A value starting with '-' would be
+	// parsed by helm as a flag instead of a release/chart name, allowing
+	// injection of arbitrary helm flags (e.g. --post-renderer) and
+	// resulting in command execution.
+	if strings.HasPrefix(p.ReleaseName, "-") {
+		return fmt.Errorf("releaseName must not start with '-', got %q", p.ReleaseName)
+	}
+	if strings.HasPrefix(p.Name, "-") {
+		return fmt.Errorf("chart name must not start with '-', got %q", p.Name)
+	}
+
 	// ChartHome might be consulted by the plugin (to read
 	// values files below it), so it must be located under
 	// the loader root (unless root restrictions are
@@ -136,10 +148,8 @@ func (p *HelmChartInflationGeneratorPlugin) errIfIllegalValuesMerge() error {
 		p.ValuesMerge = valuesMergeOptionOverride
 		return nil
 	}
-	for _, opt := range legalMergeOptions {
-		if p.ValuesMerge == opt {
-			return nil
-		}
+	if slices.Contains(legalMergeOptions, p.ValuesMerge) {
+		return nil
 	}
 	return fmt.Errorf("valuesMerge must be one of %v", legalMergeOptions)
 }
@@ -367,9 +377,9 @@ func (p *HelmChartInflationGeneratorPlugin) markHelmGeneratedResources(rm resmap
 	return nil
 }
 
-// checkHelmVersion will return an error if the helm version is not V3
+// checkHelmVersion will return an error if the helm version is not V3 or V4
 func (p *HelmChartInflationGeneratorPlugin) checkHelmVersion() error {
-	stdout, err := p.runHelmCommand([]string{"version", "-c", "--short"})
+	stdout, err := p.runHelmCommand([]string{"version", "--short"})
 	if err != nil {
 		return err
 	}
@@ -385,8 +395,8 @@ func (p *HelmChartInflationGeneratorPlugin) checkHelmVersion() error {
 		v = v[1:]
 	}
 	majorVersion := strings.Split(v, ".")[0]
-	if majorVersion != "3" {
-		return fmt.Errorf("this plugin requires helm V3 but got v%s", v)
+	if majorVersion != "3" && majorVersion != "4" {
+		return fmt.Errorf("this plugin requires helm V3 or V4 but got v%s", v)
 	}
 	return nil
 }
