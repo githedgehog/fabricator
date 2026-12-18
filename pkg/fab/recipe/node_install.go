@@ -338,8 +338,9 @@ func waitForDocker(ctx context.Context) error {
 
 // logDockerDiagnostics logs the state of the docker units into the install output, which is the only place that
 // survives a failed install: the VM is usually gone before the show-tech can be collected.
-func logDockerDiagnostics() {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+func logDockerDiagnostics(ctx context.Context) {
+	// the install context may already be expired, which is usually why this runs
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 
 	for _, args := range [][]string{
@@ -375,7 +376,7 @@ func installToolbox(ctx context.Context, f fabapi.Fabricator) error {
 	slog.Info("Installing toolbox", "image", image)
 
 	if err := waitForDocker(ctx); err != nil {
-		logDockerDiagnostics()
+		logDockerDiagnostics(ctx)
 
 		return fmt.Errorf("waiting for docker: %w", err)
 	}
@@ -387,7 +388,7 @@ func installToolbox(ctx context.Context, f fabapi.Fabricator) error {
 		cmd.Stdout = logutil.NewSink(ctx, slog.Debug, "docker-"+args[0]+": ")
 		cmd.Stderr = logutil.NewSink(ctx, slog.Debug, "docker-"+args[0]+": ")
 		if err := cmd.Run(); err != nil {
-			logDockerDiagnostics()
+			logDockerDiagnostics(ctx)
 
 			return fmt.Errorf("docker %s: %w", args[0], err)
 		}
