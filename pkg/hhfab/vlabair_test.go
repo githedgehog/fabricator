@@ -18,6 +18,7 @@ import (
 	fabapi "go.githedgehog.com/fabricator/api/fabricator/v1beta1"
 	"go.githedgehog.com/fabricator/api/meta"
 	"go.githedgehog.com/fabricator/pkg/fab"
+	"go.githedgehog.com/fabricator/pkg/fab/comp/flatcar"
 	"go.githedgehog.com/fabricator/pkg/util/apiutil"
 	kyaml "sigs.k8s.io/yaml"
 )
@@ -32,6 +33,10 @@ type airTestTopo struct {
 			NIC    string            `json:"nic_model"`
 			OOB    bool              `json:"oob"`
 			Labels map[string]string `json:"labels"`
+			Pos    struct {
+				X int `json:"x"`
+				Y int `json:"y"`
+			} `json:"positioning"`
 		} `json:"nodes"`
 		Links        [][]airTestEndpoint  `json:"links"`
 		Instructions []AirTopoInstruction `json:"instructions"`
@@ -105,6 +110,12 @@ func TestAirGenerateDefaultTopology(t *testing.T) {
 	}
 	c.Fab.Spec.Config.Control.DefaultUser.AuthorizedKeys = []string{"ssh-ed25519 AAAAcontrol1 user@host", " ssh-ed25519 AAAAcontrol2 "}
 	require.NoError(t, c.AirGenerate(t.Context(), AirOpts{SwitchModel: AirDefaultSwitchModel}))
+
+	// the work dir SSH key goes to the control node and switch users, as with vlab up
+	vlabKey, err := getVLABSSHKey(c.WorkDir)
+	require.NoError(t, err)
+	require.NotEmpty(t, vlabKey, "vlab air creates the VLAB SSH key")
+	vlabKeyFields := strings.Fields(vlabKey)
 
 	resultDir := filepath.Join(c.WorkDir, ResultDir, "air")
 	for _, name := range []string{"topology.json", "config.yaml", "include.yaml", "setup_servers.sh"} {
@@ -203,7 +214,20 @@ func TestAirGenerateDefaultTopology(t *testing.T) {
 		require.Equal(t, "virtio", node.NIC, name)
 	}
 
-	require.Len(t, topo.Content.Instructions, 2+6)
+	// the layout from the top: management network, spines, leaves, servers
+	pos := map[string][2]int{}
+	for name, node := range topo.Content.Nodes {
+		pos[name] = [2]int{node.Pos.X, node.Pos.Y}
+	}
+	require.Equal(t, map[string][2]int{
+		"mgmt-switch": {832, -64}, "control-1": {1216, -64},
+		"spine-01": {832, 192}, "spine-02": {1088, 192},
+		"leaf-01": {832, 448}, "leaf-02": {960, 448}, "leaf-03": {1088, 448},
+		"server-01": {576, 768}, "server-02": {704, 768}, "server-03": {832, 768},
+		"server-04": {960, 768}, "server-05": {1088, 768}, "server-06": {1216, 768},
+	}, pos)
+
+	require.Len(t, topo.Content.Instructions, 2+6+6)
 	instr := topo.Content.Instructions[0]
 	require.Equal(t, AirMgmtSwitchName, instr.Node)
 	require.Equal(t, "file", instr.Executor)
@@ -236,8 +260,12 @@ func TestAirGenerateDefaultTopology(t *testing.T) {
 		"\tnv set system aaa user admin hashed-password '$5$admin' || return 1\n",
 		"\tnv set system aaa user admin ssh authorized-key key0 type ssh-ed25519 || return 1\n",
 		"\tnv set system aaa user admin ssh authorized-key key0 key AAAAadmin || return 1\n",
+		"\tnv set system aaa user admin ssh authorized-key key1 type " + vlabKeyFields[0] + " || return 1\n",
+		"\tnv set system aaa user admin ssh authorized-key key1 key " + vlabKeyFields[1] + " || return 1\n",
 		"\tnv set system aaa user op role nvue-monitor || return 1\n",
 		"\tnv set system aaa user op hashed-password '$5$op' || return 1\n",
+		"\tnv set system aaa user op ssh authorized-key key0 type " + vlabKeyFields[0] + " || return 1\n",
+		"\tnv set system aaa user op ssh authorized-key key0 key " + vlabKeyFields[1] + " || return 1\n",
 		"\tnv set bridge domain br_default vlan 10,20 || return 1\n",
 		"\tnv set interface swp1-5,swp49 bridge domain br_default access 10 || return 1\n",
 		"\tnv set interface swp25-30,swp50 bridge domain br_default access 20 || return 1\n",
@@ -287,7 +315,7 @@ func TestAirGenerateDefaultTopology(t *testing.T) {
 		},
 		{Path: "/etc/hostname", Content: "control-1\n"},
 		{Path: "/etc/profile.d/hh-opt-bin.sh", Content: "case \":$PATH:\" in\n*:/opt/bin:*) ;;\n*) export PATH=\"$PATH:/opt/bin\" ;;\nesac\n"},
-		{Path: "/etc/ssh/hh-control-authorized-keys", Content: "ssh-ed25519 AAAAcontrol1 user@host\nssh-ed25519 AAAAcontrol2\n"},
+		{Path: "/etc/ssh/hh-control-authorized-keys", Content: "ssh-ed25519 AAAAcontrol1 user@host\nssh-ed25519 AAAAcontrol2\n" + vlabKey + "\n"},
 		{Path: "/etc/systemd/network/05-hh-servers.network", Content: srvNetwork},
 	}, srvInstr.Data.Files)
 	require.Equal(t, []string{
@@ -321,6 +349,40 @@ func TestAirGenerateDefaultTopology(t *testing.T) {
 		require.Equal(t, []string{
 			"systemctl disable --now lldpd || true", "networkctl reload", "networkctl reconfigure eth0",
 		}, instr.Data.PostCommands, server)
+	}
+	// the helpers vlab up installs on VLAB servers, at the paths the VLAB tooling uses
+	toolboxImage := "ghcr.io/githedgehog/toolbox:" + string(c.Fab.Status.Versions.Platform.Toolbox)
+	require.NotEqual(t, "ghcr.io/githedgehog/toolbox:", toolboxImage)
+	for i, server := range servers {
+		instr := topo.Content.Instructions[2+6+i]
+		require.Equal(t, server, instr.Node)
+		require.Equal(t, "install hhnet and the Hedgehog toolbox", instr.Name)
+		require.Equal(t, "file", instr.Executor)
+		require.False(t, instr.WaitForNetwork, server)
+		require.True(t, instr.RunAgainOnRebuild, server)
+		require.Equal(t, []AirTopoFileData{
+			{Path: "/usr/local/bin/hhnet", Content: string(hhnet)},
+			{Path: "/usr/local/bin/hhtoolbox", Content: string(flatcar.HHToolbox)},
+			{Path: "/etc/default/hh-toolbox.env", Content: "# Managed by Hedgehog Fabricator\nTOOLBOX_IMAGE=" + toolboxImage + "\n"},
+		}, instr.Data.Files, server)
+		require.Equal(t, []string{
+			"chmod 0755 /usr/local/bin/hhnet /usr/local/bin/hhtoolbox",
+			"install -d /opt/bin /etc/hedgehog",
+			"ln -sf /usr/local/bin/hhnet /opt/bin/hhnet",
+			"ln -sf /usr/local/bin/hhtoolbox /opt/bin/hhtoolbox",
+			"ln -sf /usr/local/bin/hhtoolbox /usr/local/bin/toolbox",
+			"install -m 0644 /etc/default/hh-toolbox.env /etc/hedgehog/toolbox.env",
+			"timeout 600 sh -c 'until getent hosts ghcr.io >/dev/null; do sleep 5; done'",
+			"command -v docker >/dev/null || (apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io)",
+			"for i in $(seq 1 10); do docker pull -q " + toolboxImage + " && break; sleep 15; done; docker image inspect " + toolboxImage + " >/dev/null",
+			"docker tag " + toolboxImage + " ghcr.io/githedgehog/toolbox:latest",
+		}, instr.Data.PostCommands, server)
+		if sh, err := exec.LookPath("sh"); err == nil {
+			for _, cmd := range instr.Data.PostCommands {
+				out, err := exec.CommandContext(t.Context(), sh, "-n", "-c", cmd).CombinedOutput()
+				require.NoError(t, err, "post command syntax %q: %s", cmd, out)
+			}
+		}
 	}
 	require.Equal(t, []AirTopoService{{
 		Node: oobName, Interface: AirOOBServerExtIface, Name: "ssh", NodePort: 22, ServiceType: "SSH",

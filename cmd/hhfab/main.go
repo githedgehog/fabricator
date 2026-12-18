@@ -1595,6 +1595,15 @@ func Run(ctx context.Context) error {
 								Name:  "switch-os",
 								Usage: "Air image for the switches (default: cumulus-vx-<Cumulus version this release runs on NVIDIA switches>)",
 							},
+							&cli.BoolFlag{
+								Name:  "up",
+								Usage: "import and start the simulation in Air, then upload this hhfab to the control node and install it (Air API key in " + hhfab.AirTokenEnv + ")",
+							},
+							&cli.StringFlag{
+								Name:  "air-api",
+								Usage: "Air API `URL`",
+								Value: hhfab.AirDefaultAPI,
+							},
 						}),
 						Before: before(false),
 						Action: func(c *cli.Context) error {
@@ -1602,6 +1611,9 @@ func Run(ctx context.Context) error {
 								Name:        c.String("name"),
 								SwitchModel: c.String("switch-model"),
 								SwitchOS:    c.String("switch-os"),
+								Up:          c.Bool("up"),
+								API:         c.String("air-api"),
+								Token:       os.Getenv(hhfab.AirTokenEnv),
 							}); err != nil {
 								return fmt.Errorf("air: %w", err)
 							}

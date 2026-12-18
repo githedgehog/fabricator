@@ -11,6 +11,7 @@ import (
 	"maps"
 	"net/netip"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -24,6 +25,7 @@ import (
 	wiringapi "go.githedgehog.com/fabric/api/wiring/v1beta1"
 	fabapi "go.githedgehog.com/fabricator/api/fabricator/v1beta1"
 	fmeta "go.githedgehog.com/fabricator/api/meta"
+	"go.githedgehog.com/fabricator/pkg/fab/comp/flatcar"
 	"go.githedgehog.com/fabricator/pkg/util/apiutil"
 )
 
@@ -155,7 +157,52 @@ func airServerPortIsolation(ports []string) string {
 const (
 	AirServerNetworkdFileServer = "/etc/systemd/network/05-hh-mgmt.network" // before netplan's 10-netplan-*
 	airServerMgmtInstructName   = "DHCP on the server VLAN with a MAC client ID"
+
+	// the helpers vlab up installs on VLAB servers, staged where the file executor can write (it doesn't create
+	// directories) and installed to the VLAB paths, which tests and the VLAB tooling use, by the post commands
+	airServerToolsInstructName = "install hhnet and the Hedgehog toolbox"
+	AirServerHHNetFile         = "/usr/local/bin/hhnet"
+	AirServerHHToolboxFile     = "/usr/local/bin/hhtoolbox"
+	AirServerToolboxEnvFile    = "/etc/default/hh-toolbox.env"
+	airServerNetworkWait       = 600 // seconds for the server to reach the registry
+	airServerPullAttempts      = 10
 )
+
+// airServerToolsInstruction returns the instruction that installs hhnet and the Hedgehog toolbox on a server as vlab up
+// does on VLAB ones, with Docker for the toolbox. Air servers can't reach the control node registry, which isn't
+// there yet when they boot, so they pull the toolbox image from upstream through the server VLAN NAT.
+func airServerToolsInstruction(server, image string) AirTopoInstruction {
+	return AirTopoInstruction{
+		Node:              server,
+		Name:              airServerToolsInstructName,
+		Executor:          "file",
+		RunAgainOnRebuild: true,
+		WaitForNetwork:    false,
+		Data: AirTopoInstructionData{
+			Files: []AirTopoFileData{
+				{Path: AirServerHHNetFile, Content: string(hhnet)},
+				{Path: AirServerHHToolboxFile, Content: string(flatcar.HHToolbox)},
+				{Path: AirServerToolboxEnvFile, Content: flatcar.ToolboxEnv(image)},
+			},
+			PostCommands: []string{
+				"chmod 0755 " + AirServerHHNetFile + " " + AirServerHHToolboxFile,
+				"install -d /opt/bin " + path.Dir(flatcar.ToolboxEnvPath),
+				"ln -sf " + AirServerHHNetFile + " /opt/bin/hhnet",
+				"ln -sf " + AirServerHHToolboxFile + " " + flatcar.HHToolboxPath,
+				// Ubuntu has no toolbox of its own to hand over to the Hedgehog one, as Flatcar does
+				"ln -sf " + AirServerHHToolboxFile + " /usr/local/bin/toolbox",
+				"install -m 0644 " + AirServerToolboxEnvFile + " " + flatcar.ToolboxEnvPath,
+				fmt.Sprintf("timeout %d sh -c 'until getent hosts %s >/dev/null; do sleep 5; done'",
+					airServerNetworkWait, strings.SplitN(image, "/", 2)[0]),
+				"command -v docker >/dev/null || (apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io)",
+				fmt.Sprintf("for i in $(seq 1 %d); do docker pull -q %s && break; sleep 15; done; docker image inspect %[2]s >/dev/null",
+					airServerPullAttempts, image),
+				// what the VLAB toolbox archive is tagged as
+				fmt.Sprintf("docker tag %s %s:%s", image, flatcar.ToolboxImage, flatcar.ToolboxTag),
+			},
+		},
+	}
+}
 
 // airServerMgmtNetwork returns the systemd-networkd config for the server management interface: networkd sends a DUID
 // client ID by default, and the DHCP server on the oob-mgmt-server (systemd 249) only matches its static leases on a
@@ -320,6 +367,9 @@ type AirOpts struct {
 	Name        string // simulation name, required by the import API
 	SwitchModel string // hardware model to label the switches with, e.g. SN5610, empty for none
 	SwitchOS    string // Air image the switches boot from, Cumulus VX of the NVIDIA hardware Cumulus version by default
+	Up          bool   // import and start the simulation, then install the control node on it
+	API         string // Air API URL, AirDefaultAPI by default
+	Token       string // Air API key, from AirTokenEnv
 }
 
 type AirTopoIn struct {
@@ -340,6 +390,46 @@ type AirTopoNode struct {
 	OOB     bool   // part of the management network, Air boots these nodes first
 	Model   string // labels.model, empty for none
 	Role    string // labels.role, empty for none
+	X, Y    int    // position in the Air UI
+}
+
+// Air UI layout, one row per kind of node from the top: the management network (management switch, then the node
+// running the control node), spines, leaves and servers, each row left to right in name order
+const (
+	airLayoutX          = 832
+	airLayoutServersX   = 576 // the server row starts further left, it's usually the longest
+	airLayoutMgmtStep   = 384
+	airLayoutSpineStep  = 256
+	airLayoutLeafStep   = 128
+	airLayoutServerStep = 128
+	airLayoutMgmtY      = -64
+	airLayoutSpineY     = 192
+	airLayoutLeafY      = 448
+	airLayoutServerY    = 768
+)
+
+// airLayout positions the nodes by their place in the topology, nodes are in name order within each kind
+func airLayout(nodes []AirTopoNode, mgmtNames []string) {
+	counts := map[string]int{}
+	next := func(row string) int {
+		idx := counts[row]
+		counts[row]++
+
+		return idx
+	}
+	for idx := range nodes {
+		node := &nodes[idx]
+		switch {
+		case slices.Contains(mgmtNames, node.Name):
+			node.X, node.Y = airLayoutX+airLayoutMgmtStep*slices.Index(mgmtNames, node.Name), airLayoutMgmtY
+		case node.Role == "spine":
+			node.X, node.Y = airLayoutX+airLayoutSpineStep*next("spine"), airLayoutSpineY
+		case node.Role != "":
+			node.X, node.Y = airLayoutX+airLayoutLeafStep*next("leaf"), airLayoutLeafY
+		default:
+			node.X, node.Y = airLayoutServersX+airLayoutServerStep*next("server"), airLayoutServerY
+		}
+	}
 }
 
 type AirTopoLink struct {
@@ -412,6 +502,13 @@ func (c *Config) AirGenerate(ctx context.Context, opts AirOpts) error {
 		// Air names its images cumulus-vx-<version>, e.g. cumulus-vx-5.19.0
 		opts.SwitchOS = "cumulus-vx-" + ver
 	}
+
+	// like vlab up, the work dir SSH key gets into the control node and switches, so hhfab can reach the control node
+	pub, _, err := getOrCreateSSHKey(filepath.Join(c.WorkDir, VLABDir, VLABSSHKeyFile))
+	if err != nil {
+		return fmt.Errorf("getting or creating VLAB SSH key: %w", err)
+	}
+	c.addAuthorizedKey(pub)
 
 	if len(c.Controls) != 1 {
 		return fmt.Errorf("exactly one control node is required") //nolint:err113
@@ -717,6 +814,11 @@ func (c *Config) AirGenerate(ctx context.Context, opts AirOpts) error {
 			}),
 		},
 	})
+	toolboxVersion := flatcar.ToolboxVersion(c.Fab)
+	if toolboxVersion == "" {
+		return fmt.Errorf("no toolbox version found") //nolint:err113
+	}
+	toolboxImage := flatcar.ToolboxImage + ":" + string(toolboxVersion)
 	for _, lease := range serverLeases {
 		topoIn.Instructions = append(topoIn.Instructions, AirTopoInstruction{
 			Node:              lease.Name,
@@ -734,6 +836,9 @@ func (c *Config) AirGenerate(ctx context.Context, opts AirOpts) error {
 				},
 			},
 		})
+	}
+	for _, lease := range serverLeases {
+		topoIn.Instructions = append(topoIn.Instructions, airServerToolsInstruction(lease.Name, toolboxImage))
 	}
 	topoIn.Services = append(topoIn.Services, AirTopoService{
 		Node:        oobName,
@@ -884,6 +989,8 @@ func (c *Config) AirGenerate(ctx context.Context, opts AirOpts) error {
 			})
 		}
 	}
+
+	airLayout(topoIn.Nodes, []string{AirMgmtSwitchName, oobName})
 
 	topoBuf := &bytes.Buffer{}
 	if err := cfgTmpl.Execute(topoBuf, topoIn); err != nil {

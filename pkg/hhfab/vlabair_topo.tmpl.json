@@ -31,7 +31,11 @@
         },
         {{- end }}
         "cpu_options": [],
-        "storage_pci": {}
+        "storage_pci": {},
+        "positioning": {
+          "x": {{ $node.X }},
+          "y": {{ $node.Y }}
+        }
       }
       {{ end }}
     },

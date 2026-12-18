@@ -13,5 +13,12 @@ func AirGenerate(ctx context.Context, workDir, cacheDir string, hMode HydrateMod
 		return err
 	}
 
-	return cfg.AirGenerate(ctx, opts)
+	if err := cfg.AirGenerate(ctx, opts); err != nil {
+		return err
+	}
+	if !opts.Up {
+		return nil
+	}
+
+	return cfg.AirUp(ctx, opts)
 }
