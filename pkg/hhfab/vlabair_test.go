@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -18,6 +19,7 @@ import (
 	"go.githedgehog.com/fabricator/api/meta"
 	"go.githedgehog.com/fabricator/pkg/fab"
 	"go.githedgehog.com/fabricator/pkg/util/apiutil"
+	kyaml "sigs.k8s.io/yaml"
 )
 
 type airTestTopo struct {
@@ -27,6 +29,7 @@ type airTestTopo struct {
 		OOB   *bool `json:"oob"`
 		Nodes map[string]struct {
 			OS     string            `json:"os"`
+			NIC    string            `json:"nic_model"`
 			OOB    bool              `json:"oob"`
 			Labels map[string]string `json:"labels"`
 		} `json:"nodes"`
@@ -96,6 +99,11 @@ func newAirTestConfig(t *testing.T, mgmtSubnet, vip, dhcpStart, dhcpEnd string) 
 
 func TestAirGenerateDefaultTopology(t *testing.T) {
 	c := newAirTestConfig(t, AirManagementSubnet, "192.168.200.1/32", "192.168.200.128", "192.168.200.253")
+	c.Fab.Spec.Config.Fabric.DefaultSwitchUsers = map[string]fabapi.SwitchUser{
+		"admin": {Role: "admin", PasswordHash: "$5$admin", AuthorizedKeys: []string{"ssh-ed25519 AAAAadmin user@host"}},
+		"op":    {Role: "operator", PasswordHash: "$5$op"},
+	}
+	c.Fab.Spec.Config.Control.DefaultUser.AuthorizedKeys = []string{"ssh-ed25519 AAAAcontrol1 user@host", " ssh-ed25519 AAAAcontrol2 "}
 	require.NoError(t, c.AirGenerate(t.Context(), AirOpts{SwitchModel: AirDefaultSwitchModel}))
 
 	resultDir := filepath.Join(c.WorkDir, ResultDir, "air")
@@ -134,12 +142,16 @@ func TestAirGenerateDefaultTopology(t *testing.T) {
 	}
 	require.Equal(t, map[string]string{"model": AirMgmtSwitchModel, "role": "mgmt"}, nodes[AirMgmtSwitchName].Labels)
 	require.True(t, nodes[AirMgmtSwitchName].OOB)
-	require.Equal(t, AirOOBServerOS, nodes[AirOOBServerName].OS)
-	require.True(t, nodes[AirOOBServerName].OOB)
+	// the oob-mgmt-server is named after the control node, so Air's own hostname init sets the name it needs
+	oobName := c.Controls[0].Name
+	require.Equal(t, "control-1", oobName)
+	require.NotContains(t, nodes, "oob-mgmt-server")
+	require.Equal(t, AirOOBServerOS, nodes[oobName].OS)
+	require.True(t, nodes[oobName].OOB)
 
 	// 2 links per spine-leaf pair, 2 ESLAG servers with 2 links, 2 bundled with 2 and 2 unbundled with 1, then a
-	// management link per switch, the management switch uplink and the oob-mgmt-server outbound link
-	require.Len(t, topo.Content.Links, 6*2+2*2+2*2+2*1+5+1+1)
+	// management link per switch and server, the 2 management switch uplinks and the oob-mgmt-server outbound link
+	require.Len(t, topo.Content.Links, 6*2+2*2+2*2+2*1+5+6+2+1)
 
 	used := map[string]bool{}
 	macs := map[string]string{} // node/interface -> MAC
@@ -167,61 +179,188 @@ func TestAirGenerateDefaultTopology(t *testing.T) {
 		peers[link[0].Node+"/"+link[0].Interface] = link[1].Node + "/" + link[1].Interface
 	}
 
-	// the switch management ports and only them are on the management switch, which goes up to the oob-mgmt-server
+	// switch management ports from swp1 and servers from swp25 on the management switch, each group with its own
+	// uplink to the oob-mgmt-server
 	for idx, name := range switches {
-		require.Equal(t, fmt.Sprintf("%s/swp%d", AirMgmtSwitchName, idx+1), peers[name+"/eth0"], name)
+		require.Equal(t, fmt.Sprintf("%s/swp%d", AirMgmtSwitchName, 1+idx), peers[name+"/eth0"], name)
 	}
-	for _, name := range servers {
-		require.NotContains(t, used, name+"/eth0", "servers aren't on the management network")
+	for idx, name := range servers {
+		require.Equal(t, fmt.Sprintf("%s/swp%d", AirMgmtSwitchName, 25+idx), peers[name+"/eth0"], name)
 	}
-	require.Equal(t, AirOOBServerName+"/"+AirOOBServerMgmtIface, peers[AirMgmtSwitchName+"/"+AirMgmtSwitchUplink])
-	require.Equal(t, []string{AirOOBServerName + "/" + AirOOBServerExtIface}, outbound)
+	require.Equal(t, AirMgmtSwitchName+"/swp49", peers[oobName+"/eth1"])
+	require.Equal(t, AirMgmtSwitchName+"/swp50", peers[oobName+"/eth2"])
+	require.Equal(t, []string{oobName + "/" + AirOOBServerExtIface}, outbound)
 	mgmtPorts := 0
 	for key := range used {
 		if strings.HasPrefix(key, AirMgmtSwitchName+"/") {
 			mgmtPorts++
 		}
 	}
-	require.Equal(t, len(switches)+1, mgmtPorts)
+	require.Equal(t, len(switches)+len(servers)+2, mgmtPorts)
 
-	// the management switch bridges its ports and the oob-mgmt-server is reachable over SSH
-	require.Len(t, topo.Content.Instructions, 1)
+	// the management switch keeps switches and servers in VLANs of their own and the oob-mgmt-server is reachable over SSH
+	for name, node := range topo.Content.Nodes {
+		require.Equal(t, "virtio", node.NIC, name)
+	}
+
+	require.Len(t, topo.Content.Instructions, 2+6)
 	instr := topo.Content.Instructions[0]
 	require.Equal(t, AirMgmtSwitchName, instr.Node)
-	require.Equal(t, "shell", instr.Executor)
+	require.Equal(t, "file", instr.Executor)
 	require.False(t, instr.WaitForNetwork, "there is no Air OOB network to wait for")
-	require.Contains(t, instr.Data.Commands, "nv set interface swp1-5,swp49 bridge domain br_default")
+	require.True(t, instr.RunAgainOnRebuild)
+	require.Equal(t, []string{
+		"bash /usr/local/sbin/hh-mgmt-switch-config.sh >/var/log/hh-mgmt-switch-config.log 2>&1",
+	}, instr.Data.PostCommands)
+	require.Len(t, instr.Data.Files, 2)
+	require.Equal(t, "/usr/local/sbin/hh-mgmt-switch-config.sh", instr.Data.Files[0].Path)
+	// servers only reach the oob-mgmt-server uplink (swp50), not each other
+	stanza := ""
+	for port := 25; port <= 30; port++ {
+		stanza += fmt.Sprintf("post-up bridge link set dev swp%d isolated on\n", port)
+	}
+	require.Equal(t, "/etc/hh-mgmt-switch-isolation.yaml", instr.Data.Files[1].Path)
+	patch := []map[string]map[string]map[string]map[string]map[string]map[string]string{}
+	require.NoError(t, kyaml.UnmarshalStrict([]byte(instr.Data.Files[1].Content), &patch), "NVUE patch must be YAML")
+	require.Equal(t, []map[string]map[string]map[string]map[string]map[string]map[string]string{{
+		"set": {"system": {"config": {"snippet": {"ifupdown2_eni": {"br_default": stanza}}}}},
+	}}, patch, "a traditional snippet for the br_default stanza")
+	script := instr.Data.Files[0].Content
+	// in order, so the next one is searched after the previous one
+	rest := script
+	for _, line := range []string{
+		"until nv show system >/dev/null 2>&1; do sleep 5; done\n",
+		"ztp -d || true\n",
+		"\tnv set system hostname mgmt-switch || return 1\n",
+		"\tnv set system aaa user admin role system-admin || return 1\n",
+		"\tnv set system aaa user admin hashed-password '$5$admin' || return 1\n",
+		"\tnv set system aaa user admin ssh authorized-key key0 type ssh-ed25519 || return 1\n",
+		"\tnv set system aaa user admin ssh authorized-key key0 key AAAAadmin || return 1\n",
+		"\tnv set system aaa user op role nvue-monitor || return 1\n",
+		"\tnv set system aaa user op hashed-password '$5$op' || return 1\n",
+		"\tnv set bridge domain br_default vlan 10,20 || return 1\n",
+		"\tnv set interface swp1-5,swp49 bridge domain br_default access 10 || return 1\n",
+		"\tnv set interface swp25-30,swp50 bridge domain br_default access 20 || return 1\n",
+		"\tnv set system lldp state enabled || return 1\n",
+		"\tnv set interface swp1-5,swp49,swp25-30,swp50 lldp state enabled || return 1\n",
+		"\tnv config patch /etc/hh-mgmt-switch-isolation.yaml || return 1\n",
+		"\tnv config apply -y\n",
+		"\tnv config show -o json | grep -q br_default &&\n\t\tid -u admin >/dev/null 2>&1 &&\n\t\tid -u op >/dev/null 2>&1 &&\n" +
+			"\t\tbridge -d link show dev swp25 | grep -q 'isolated on' &&\n",
+		"\t\tbridge -d link show dev swp30 | grep -q 'isolated on'\n",
+		"for attempt in $(seq 1 20); do\n",
+		"\tif configure && applied; then\n\t\tnv config save\n",
+		"exit 1\n",
+	} {
+		idx := strings.Index(rest, line)
+		require.GreaterOrEqual(t, idx, 0, "script is missing, or has out of order: %q\n%s", line, script)
+		rest = rest[idx+len(line):]
+	}
+	if bash, err := exec.LookPath("bash"); err == nil {
+		out, err := exec.CommandContext(t.Context(), bash, "-n", "-c", script).CombinedOutput()
+		require.NoError(t, err, "script syntax: %s", out)
+	}
+
+	srvInstr := topo.Content.Instructions[1]
+	require.Equal(t, oobName, srvInstr.Node)
+	require.Equal(t, "file", srvInstr.Executor)
+	require.False(t, srvInstr.WaitForNetwork, "there is no Air OOB network to wait for")
+	require.True(t, srvInstr.RunAgainOnRebuild)
+	require.Empty(t, srvInstr.Data.Commands)
+	srvNetwork := "[Match]\nName=eth2\n\n" +
+		"[Network]\nAddress=172.31.0.1/24\nDHCPServer=yes\nIPMasquerade=ipv4\nConfigureWithoutCarrier=yes\nLLDP=yes\nEmitLLDP=yes\n\n" +
+		"[DHCPServer]\nPoolOffset=11\nPoolSize=240\nEmitRouter=yes\nEmitDNS=yes\n"
+	for i := 1; i <= 6; i++ {
+		srvNetwork += fmt.Sprintf("\n# server-%02d\n[DHCPServerStaticLease]\nMACAddress=44:38:39:fe:%02x:00\nAddress=172.31.0.%d\n", i, i, 10+i)
+	}
+	// what the control ignition sets up on Flatcar, for the control install on the Ubuntu oob-mgmt-server
+	require.Equal(t, []AirTopoFileData{
+		{
+			Path: "/etc/systemd/network/05-hh-mgmt.network",
+			Content: "[Match]\nName=eth1\nType=ether\n\n[Network]\nAddress=192.168.200.5/24\nAddress=192.168.200.1/32\nDHCP=no\n" +
+				"IPv6AcceptRA=no\nIPv6SendRA=no\nLLDP=yes\nEmitLLDP=yes\nConfigureWithoutCarrier=yes\n",
+		},
+		{Path: "/etc/systemd/network/10-dummy.netdev", Content: "[NetDev]\nName=dummy0\nKind=dummy\n"},
+		{
+			Path:    "/etc/systemd/network/11-dummy.network",
+			Content: "[Match]\nName=dummy0\n\n[Network]\nAddress=172.30.90.0/31\n\n[Route]\nGateway=172.30.90.1\nDestination=0.0.0.0/0\nMetric=42000\n",
+		},
+		{Path: "/etc/hostname", Content: "control-1\n"},
+		{Path: "/etc/profile.d/hh-opt-bin.sh", Content: "case \":$PATH:\" in\n*:/opt/bin:*) ;;\n*) export PATH=\"$PATH:/opt/bin\" ;;\nesac\n"},
+		{Path: "/etc/ssh/hh-control-authorized-keys", Content: "ssh-ed25519 AAAAcontrol1 user@host\nssh-ed25519 AAAAcontrol2\n"},
+		{Path: "/etc/systemd/network/05-hh-servers.network", Content: srvNetwork},
+	}, srvInstr.Data.Files)
+	require.Equal(t, []string{
+		"mkdir -p /opt/bin",
+		"hostnamectl set-hostname control-1",
+		"grep -qx '127.0.0.1 control-1' /etc/hosts || echo '127.0.0.1 control-1' >> /etc/hosts",
+		"install -d -m 700 -o ubuntu -g ubuntu /home/ubuntu/.ssh",
+		"touch /home/ubuntu/.ssh/authorized_keys && chown ubuntu:ubuntu /home/ubuntu/.ssh/authorized_keys && chmod 600 /home/ubuntu/.ssh/authorized_keys",
+		`while read -r k; do grep -qxF "$k" /home/ubuntu/.ssh/authorized_keys || echo "$k" >> /home/ubuntu/.ssh/authorized_keys; done < /etc/ssh/hh-control-authorized-keys`,
+		"systemctl disable --now isc-dhcp-server isc-dhcp-server6 || true",
+		"systemctl enable --now systemd-networkd",
+		"networkctl reload",
+		"networkctl reconfigure eth1 eth2",
+	}, srvInstr.Data.PostCommands)
+	if sh, err := exec.LookPath("sh"); err == nil {
+		out, err := exec.CommandContext(t.Context(), sh, "-n", "-c", srvInstr.Data.Files[4].Content).CombinedOutput()
+		require.NoError(t, err, "profile syntax: %s", out)
+	}
+
+	for i, server := range servers {
+		instr := topo.Content.Instructions[2+i]
+		require.Equal(t, server, instr.Node)
+		require.Equal(t, "file", instr.Executor)
+		require.False(t, instr.WaitForNetwork, server)
+		require.True(t, instr.RunAgainOnRebuild, server)
+		require.Equal(t, []AirTopoFileData{{
+			Path: "/etc/systemd/network/05-hh-mgmt.network",
+			Content: fmt.Sprintf("[Match]\nMACAddress=44:38:39:fe:%02x:00\n\n[Network]\nDHCP=ipv4\nLLDP=yes\nEmitLLDP=yes\n\n"+
+				"[DHCPv4]\nClientIdentifier=mac\n", i+1),
+		}}, instr.Data.Files, server)
+		require.Equal(t, []string{
+			"systemctl disable --now lldpd || true", "networkctl reload", "networkctl reconfigure eth0",
+		}, instr.Data.PostCommands, server)
+	}
 	require.Equal(t, []AirTopoService{{
-		Node: AirOOBServerName, Interface: AirOOBServerExtIface, Name: "ssh", NodePort: 22, ServiceType: "SSH",
+		Node: oobName, Interface: AirOOBServerExtIface, Name: "ssh", NodePort: 22, ServiceType: "SSH",
 	}}, topo.Content.Services)
 
 	// VLAB-style MACs with the Cumulus OUI: switch management ports by switch ID (in name order, as vlab gen numbers
 	// them), everything else by node ID (servers and then switches from 1, the management switch after them and the
 	// oob-mgmt-server, running the control node, 0) and port number
 	require.Equal(t, map[string]string{
-		"leaf-01/eth0":         "44:38:39:ff:00:00",
-		"spine-02/eth0":        "44:38:39:ff:04:00",
-		"server-01/eth2":       "44:38:39:fe:01:02",
-		"leaf-01/swp1":         "44:38:39:fe:07:01",
-		"leaf-02/swp8":         "44:38:39:fe:08:08",
-		"spine-01/swp1":        "44:38:39:fe:0a:01",
-		"spine-02/swp6":        "44:38:39:fe:0b:06",
-		"mgmt-switch/swp1":     "44:38:39:fe:0c:01",
-		"mgmt-switch/swp49":    "44:38:39:fe:0c:31",
-		"oob-mgmt-server/eth0": "44:38:39:fe:00:00",
-		"oob-mgmt-server/eth1": "44:38:39:fe:00:01",
+		"leaf-01/eth0":      "44:38:39:ff:00:00",
+		"spine-02/eth0":     "44:38:39:ff:04:00",
+		"server-01/eth0":    "44:38:39:fe:01:00",
+		"server-01/eth2":    "44:38:39:fe:01:02",
+		"leaf-01/swp1":      "44:38:39:fe:07:01",
+		"leaf-02/swp8":      "44:38:39:fe:08:08",
+		"spine-01/swp1":     "44:38:39:fe:0a:01",
+		"spine-02/swp6":     "44:38:39:fe:0b:06",
+		"mgmt-switch/swp1":  "44:38:39:fe:0c:01",
+		"mgmt-switch/swp25": "44:38:39:fe:0c:19",
+		"mgmt-switch/swp49": "44:38:39:fe:0c:31",
+		"mgmt-switch/swp50": "44:38:39:fe:0c:32",
+		"control-1/eth0":    "44:38:39:fe:00:00",
+		"control-1/eth1":    "44:38:39:fe:00:01",
+		"control-1/eth2":    "44:38:39:fe:00:02",
 	}, map[string]string{
-		"leaf-01/eth0":         macs["leaf-01/eth0"],
-		"spine-02/eth0":        macs["spine-02/eth0"],
-		"server-01/eth2":       macs["server-01/eth2"],
-		"leaf-01/swp1":         macs["leaf-01/swp1"],
-		"leaf-02/swp8":         macs["leaf-02/swp8"],
-		"spine-01/swp1":        macs["spine-01/swp1"],
-		"spine-02/swp6":        macs["spine-02/swp6"],
-		"mgmt-switch/swp1":     macs["mgmt-switch/swp1"],
-		"mgmt-switch/swp49":    macs["mgmt-switch/swp49"],
-		"oob-mgmt-server/eth0": macs["oob-mgmt-server/eth0"],
-		"oob-mgmt-server/eth1": macs["oob-mgmt-server/eth1"],
+		"leaf-01/eth0":      macs["leaf-01/eth0"],
+		"spine-02/eth0":     macs["spine-02/eth0"],
+		"server-01/eth0":    macs["server-01/eth0"],
+		"server-01/eth2":    macs["server-01/eth2"],
+		"leaf-01/swp1":      macs["leaf-01/swp1"],
+		"leaf-02/swp8":      macs["leaf-02/swp8"],
+		"spine-01/swp1":     macs["spine-01/swp1"],
+		"spine-02/swp6":     macs["spine-02/swp6"],
+		"mgmt-switch/swp1":  macs["mgmt-switch/swp1"],
+		"mgmt-switch/swp25": macs["mgmt-switch/swp25"],
+		"mgmt-switch/swp49": macs["mgmt-switch/swp49"],
+		"mgmt-switch/swp50": macs["mgmt-switch/swp50"],
+		"control-1/eth0":    macs["control-1/eth0"],
+		"control-1/eth1":    macs["control-1/eth1"],
+		"control-1/eth2":    macs["control-1/eth2"],
 	})
 	seen := map[string]string{}
 	for iface, mac := range macs {
@@ -240,7 +379,7 @@ func TestAirGenerateDefaultTopology(t *testing.T) {
 		require.Contains(t, string(include), "mac: "+mac)
 		require.Contains(t, string(config), mac+": 192.168.200.")
 	}
-	require.NotContains(t, string(config), AirOUI+":fe:", "only switches get static management IPs")
+	require.NotContains(t, string(config), AirOUI+":fe:", "only switches get static management IPs, servers aren't on their VLAN")
 	require.NotContains(t, string(include), "0c:20:12")
 }
 
@@ -258,8 +397,95 @@ func TestAirGenerateNoModel(t *testing.T) {
 	require.Equal(t, "cumulus-vx-5.16.1", topo.Content.Nodes["spine-01"].OS)
 }
 
+func TestAirLLDPCmd(t *testing.T) {
+	for image, cmd := range map[string]string{
+		"cumulus-vx-5.19.0": "nv set system lldp",
+		"cumulus-vx-5.15.0": "nv set system lldp",
+		"cumulus-vx-6.0.0":  "nv set system lldp",
+		"cumulus-vx-5.14.1": "nv set service lldp",
+		"cumulus-vx-4.4.5":  "nv set service lldp",
+		"custom-image":      "nv set system lldp",
+	} {
+		require.Equal(t, cmd, airLLDPCmd(image), image)
+	}
+}
+
 func TestAirGenerateWrongManagementSubnet(t *testing.T) {
 	c := newAirTestConfig(t, "172.30.0.0/21", "172.30.0.1/32", "172.30.4.0", "172.30.7.254")
 	err := c.AirGenerate(t.Context(), AirOpts{})
 	require.ErrorContains(t, err, AirManagementSubnet)
+}
+
+func TestAirGenerateReservedControlName(t *testing.T) {
+	for _, name := range []string{AirMgmtSwitchName, "server-01", "leaf-01"} {
+		c := newAirTestConfig(t, AirManagementSubnet, "192.168.200.1/32", "192.168.200.128", "192.168.200.253")
+		c.Controls[0].Name = name
+		require.ErrorContains(t, c.AirGenerate(t.Context(), AirOpts{SwitchModel: AirDefaultSwitchModel}), "reserved", name)
+	}
+}
+
+func TestAirControlUserKeys(t *testing.T) {
+	files, cmds, err := airControlUserKeys(nil)
+	require.NoError(t, err)
+	require.Empty(t, files)
+	require.Empty(t, cmds, "nothing to add without keys")
+
+	for _, keys := range [][]string{{""}, {"  "}, {"ssh-ed25519 AAAA\nssh-ed25519 BBBB"}, {"ssh-ed25519 AAAA\rBBBB"}} {
+		_, _, err := airControlUserKeys(keys)
+		require.Error(t, err, "%q", keys)
+	}
+
+	// the merge keeps the keys already there and adds each key once, also when it runs again on rebuild
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("no sh")
+	}
+	files, cmds, err = airControlUserKeys([]string{"ssh-ed25519 AAAAnew a@b", "ssh-ed25519 AAAAold c@d"})
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+	require.Len(t, cmds, 3)
+	dir := t.TempDir()
+	keysFile, authKeys := filepath.Join(dir, "keys"), filepath.Join(dir, "authorized_keys")
+	require.NoError(t, os.WriteFile(keysFile, []byte(files[0].Content), 0o600))
+	require.NoError(t, os.WriteFile(authKeys, []byte("ssh-ed25519 AAAAair x@y\nssh-ed25519 AAAAold c@d\n"), 0o600))
+	merge := strings.NewReplacer(AirControlKeysFile, keysFile, AirOOBServerUserKeysDir+"/authorized_keys", authKeys).Replace(cmds[2])
+	for range 2 {
+		out, err := exec.CommandContext(t.Context(), sh, "-c", merge).CombinedOutput()
+		require.NoError(t, err, "merge: %s", out)
+	}
+	got, err := os.ReadFile(authKeys)
+	require.NoError(t, err)
+	require.Equal(t, "ssh-ed25519 AAAAair x@y\nssh-ed25519 AAAAold c@d\nssh-ed25519 AAAAnew a@b\n", string(got))
+}
+
+func TestAirSwitchUserCmdsInvalid(t *testing.T) {
+	for name, user := range map[string]fabapi.SwitchUser{
+		"unknown role":   {Role: "superuser", PasswordHash: "$5$x"},
+		"no hash":        {Role: "admin"},
+		"quote in hash":  {Role: "admin", PasswordHash: "$5$x'y"},
+		"key without it": {Role: "admin", PasswordHash: "$5$x", AuthorizedKeys: []string{"ssh-ed25519"}},
+	} {
+		_, err := airSwitchUserCmds(map[string]fabapi.SwitchUser{"admin": user})
+		require.Error(t, err, name)
+	}
+}
+
+func TestAirControlHostFilesInvalid(t *testing.T) {
+	control := fabapi.ControlNode{
+		Name: "control-1",
+		Spec: fabapi.ControlNodeSpec{
+			Management: fabapi.ControlNodeManagement{IP: "192.168.200.5/24"},
+			Dummy:      fabapi.ControlNodeDummy{IP: "172.30.90.0/30"},
+		},
+	}
+	_, err := airControlHostFiles(control, "192.168.200.1/32")
+	require.Error(t, err, "dummy must be a /31")
+
+	control.Spec.Dummy.IP = "172.30.90.0/31"
+	_, err = airControlHostFiles(control, "")
+	require.Error(t, err, "VIP is required")
+
+	files, err := airControlHostFiles(control, "192.168.200.1/32")
+	require.NoError(t, err)
+	require.Len(t, files, 5)
 }

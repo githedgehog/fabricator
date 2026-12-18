@@ -23,6 +23,7 @@ import (
 	vpcapi "go.githedgehog.com/fabric/api/vpc/v1beta1"
 	wiringapi "go.githedgehog.com/fabric/api/wiring/v1beta1"
 	fabapi "go.githedgehog.com/fabricator/api/fabricator/v1beta1"
+	fmeta "go.githedgehog.com/fabricator/api/meta"
 	"go.githedgehog.com/fabricator/pkg/util/apiutil"
 )
 
@@ -41,19 +42,253 @@ const (
 )
 
 // Instead of the Air automatic OOB network, which cables eth0 of every node, the topology has a management network of
-// its own: an SN2201 bridging the switch management ports (eth0) to eth1 of the oob-mgmt-server that runs the control
-// node, which serves DHCP on it. The oob-mgmt-server reaches outside the simulation through eth0.
+// its own on an SN2201 with two VLANs, like the two kinds of VLAB management NICs:
+//   - switches: the switch management ports (eth0) on the first half of the 1G ports with eth1 of the oob-mgmt-server
+//     that runs the control node, which serves DHCP on it, as the VLAB management bridge does
+//   - servers: the server eth0 on the second half with eth2 of the oob-mgmt-server, standing in for the VLAB usernet
+//     NIC the hypervisor serves DHCP and NAT on: systemd-networkd on the oob-mgmt-server does both
+//
+// The oob-mgmt-server reaches outside the simulation through eth0. It is the Air node running the control node and is
+// named after it (control-1 by default) and booted from Air's oob-mgmt-server image.
 const (
-	AirOOBServerName       = "oob-mgmt-server"
-	AirOOBServerOS         = "oob-mgmt-server"
-	AirMgmtSwitchName      = "mgmt-switch"
-	AirMgmtSwitchModel     = "SN2201"
-	AirMgmtSwitchMaxPorts  = 48 // SN2201 1G ports, swp1-48, one per switch
-	AirMgmtSwitchUplink    = "swp49"
-	AirOOBServerMgmtIface  = "eth1"
-	AirOOBServerExtIface   = "eth0"
-	AirMgmtBridgeIfacesFmt = "swp1-%d," + AirMgmtSwitchUplink
+	AirOOBServerOS            = "oob-mgmt-server"
+	AirOOBServerExtIface      = "eth0"
+	AirOOBServerMgmtIface     = "eth1"
+	AirOOBServerServersIface  = "eth2"
+	AirMgmtSwitchName         = "mgmt-switch"
+	AirMgmtSwitchModel        = "SN2201"
+	AirMgmtSwitchPortsPerVLAN = 24 // half of the SN2201 1G ports, swp1-48
+	AirMgmtSwitchFirstPort    = 1  // first switch port, the switch VLAN has swp1-24
+	AirMgmtServerFirstPort    = AirMgmtSwitchFirstPort + AirMgmtSwitchPortsPerVLAN
+	AirMgmtSwitchUplink       = "swp49" // to the oob-mgmt-server, switch VLAN
+	AirMgmtServerUplink       = "swp50" // to the oob-mgmt-server, server VLAN
+	AirMgmtSwitchVLAN         = 10
+	AirMgmtServerVLAN         = 20
+
+	// AirServerSubnet is the server VLAN subnet, the range VLAB server usernet NICs come from, clear of the 172.28-30
+	// fabric defaults; the oob-mgmt-server is the first address and the servers get static leases from the 11th
+	AirServerSubnet     = "172.31.0.0/24"
+	AirServerFirstLease = 11
+	// the pool has to hold the static leases: the systemd 249 DHCP server on the oob-mgmt-server offers a static
+	// lease outside of it but never acks it; dynamic leases skip the static addresses
+	AirServerPoolOffset   = AirServerFirstLease
+	AirServerPoolSize     = 240
+	AirServerNetworkdFile = "/etc/systemd/network/05-hh-servers.network" // before netplan's 10-netplan-*
 )
+
+// airSwitchUserCmds returns the NVUE commands that create the fabric switch users, so the management switch takes the
+// same logins as the fabric switches instead of cumulus with its forced first-login password change
+func airSwitchUserCmds(users map[string]fabapi.SwitchUser) ([]string, error) {
+	roles := map[string]string{"admin": "system-admin", "operator": "nvue-monitor"}
+	cmds := []string{}
+	for _, name := range slices.Sorted(maps.Keys(users)) {
+		user := users[name]
+		role, ok := roles[user.Role]
+		if !ok {
+			return nil, fmt.Errorf("unsupported switch user %q role %q", name, user.Role) //nolint:err113
+		}
+		if user.PasswordHash == "" || strings.Contains(user.PasswordHash, "'") {
+			return nil, fmt.Errorf("switch user %q needs a password hash without single quotes", name) //nolint:err113
+		}
+		prefix := "nv set system aaa user " + name
+		cmds = append(cmds, prefix+" role "+role, prefix+" hashed-password '"+user.PasswordHash+"'")
+		for idx, key := range user.AuthorizedKeys {
+			fields := strings.Fields(key)
+			if len(fields) < 2 {
+				return nil, fmt.Errorf("switch user %q authorized key %d is not \"<type> <key> [comment]\"", name, idx) //nolint:err113
+			}
+			keyName := fmt.Sprintf("%s ssh authorized-key key%d", prefix, idx)
+			cmds = append(cmds, keyName+" type "+fields[0], keyName+" key "+fields[1])
+		}
+	}
+
+	return cmds, nil
+}
+
+const (
+	AirMgmtSwitchScript    = "/usr/local/sbin/hh-mgmt-switch-config.sh"
+	AirMgmtSwitchScriptLog = "/var/log/hh-mgmt-switch-config.log"
+	// NVUE patch with the snippet that isolates the server ports; the file executor doesn't create directories
+	AirMgmtSwitchIsolationPatch = "/etc/hh-mgmt-switch-isolation.yaml"
+	airMgmtSwitchAttempts       = 20
+	airMgmtSwitchRetryWait      = 15 // seconds
+)
+
+// airMgmtSwitchScript returns the script that configures the management switch. Right after boot an NVUE apply can
+// fail, because something else (such as ZTP) is running ifupdown, and still exit 0 after rolling back, so the script
+// checks the applied config and retries
+func airMgmtSwitchScript(setCmds, checks []string) string {
+	b := &strings.Builder{}
+	b.WriteString("#!/bin/bash\n# generated by hhfab vlab air\n\n")
+	b.WriteString("until nv show system >/dev/null 2>&1; do sleep 5; done\n\n")
+	b.WriteString("# nothing provisions the management switch, ZTP only keeps looking for a server\nztp -d || true\n\n")
+	b.WriteString("configure() {\n")
+	for _, cmd := range setCmds {
+		b.WriteString("\t" + cmd + " || return 1\n")
+	}
+	b.WriteString("\tnv config apply -y\n}\n\n")
+	b.WriteString("applied() {\n\t" + strings.Join(checks, " &&\n\t\t") + "\n}\n\n")
+	fmt.Fprintf(b, "for attempt in $(seq 1 %d); do\n", airMgmtSwitchAttempts)
+	b.WriteString("\techo \"attempt $attempt: $(date -Is)\"\n")
+	b.WriteString("\tif configure && applied; then\n\t\tnv config save\n\t\techo configured\n\t\texit 0\n\tfi\n")
+	fmt.Fprintf(b, "\tsleep %d\ndone\n\n", airMgmtSwitchRetryWait)
+	b.WriteString("echo \"not configured, see nv config history and /var/log/nv-config-apply\" >&2\nexit 1\n")
+
+	return b.String()
+}
+
+// airServerPortIsolation returns the NVUE patch that isolates the server ports of the management switch from each
+// other, so servers only reach the oob-mgmt-server uplink, as each VLAB server has a usernet NIC of its own. Cumulus has
+// no NVUE setting for it, so a traditional /etc/network/interfaces snippet sets the Linux bridge port flag (an isolated
+// port only forwards to ports that aren't). It's on the bridge as the ports aren't bridge ports yet in their own
+// post-up, and NVUE takes only one snippet per file, so it has every port.
+func airServerPortIsolation(ports []string) string {
+	b := &strings.Builder{}
+	b.WriteString("- set:\n    system:\n      config:\n        snippet:\n          ifupdown2_eni:\n            br_default: |\n")
+	for _, port := range ports {
+		fmt.Fprintf(b, "              post-up bridge link set dev %s isolated on\n", port)
+	}
+
+	return b.String()
+}
+
+const (
+	AirServerNetworkdFileServer = "/etc/systemd/network/05-hh-mgmt.network" // before netplan's 10-netplan-*
+	airServerMgmtInstructName   = "DHCP on the server VLAN with a MAC client ID"
+)
+
+// airServerMgmtNetwork returns the systemd-networkd config for the server management interface: networkd sends a DUID
+// client ID by default, and the DHCP server on the oob-mgmt-server (systemd 249) only matches its static leases on a
+// MAC one
+func airServerMgmtNetwork(mac string) string {
+	return fmt.Sprintf("[Match]\nMACAddress=%s\n\n[Network]\nDHCP=ipv4\nLLDP=yes\nEmitLLDP=yes\n\n[DHCPv4]\nClientIdentifier=mac\n", mac)
+}
+
+const (
+	// the control node host files Flatcar gets from the control ignition (control_butane.tmpl.yaml), for the Ubuntu
+	// oob-mgmt-server; the management network sorts before netplan's 10-netplan-* so it wins if netplan has eth1 too
+	AirControlMgmtNetworkdFile = "/etc/systemd/network/05-hh-mgmt.network"
+	AirControlDummyNetdevFile  = "/etc/systemd/network/10-dummy.netdev"
+	AirControlDummyNetworkFile = "/etc/systemd/network/11-dummy.network"
+	AirControlOptBinProfile    = "/etc/profile.d/hh-opt-bin.sh"
+	// the keys of the control default user (core on Flatcar) for the image's own user: Air only installs the keys of
+	// an Air account on simulations that account created with the Air OOB network, and neither holds here
+	AirControlKeysFile       = "/etc/ssh/hh-control-authorized-keys"
+	AirOOBServerUser         = "ubuntu"
+	AirOOBServerUserKeysDir  = "/home/" + AirOOBServerUser + "/.ssh"
+	airOOBServerInstructName = "prepare the control node host and serve DHCP and NAT on the server VLAN"
+)
+
+// airControlHostFiles returns what the control ignition sets up on Flatcar and the control install expects: the
+// management addresses (it checks them first), dummy0 with the fallback default route k3s needs and the hostname,
+// plus /opt/bin on the PATH, which Flatcar has and Ubuntu doesn't
+func airControlHostFiles(control fabapi.ControlNode, vip fmeta.Prefix) ([]AirTopoFileData, error) {
+	dummyIP, err := control.Spec.Dummy.IP.Parse()
+	if err != nil {
+		return nil, fmt.Errorf("parsing control dummy IP: %w", err)
+	}
+	if dummyIP.Bits() != 31 {
+		return nil, fmt.Errorf("control dummy IP must be a /31: %s", dummyIP) //nolint:err113
+	}
+	if control.Spec.Management.IP == "" || vip == "" {
+		return nil, fmt.Errorf("control management IP and VIP are required") //nolint:err113
+	}
+
+	return []AirTopoFileData{
+		{
+			Path: AirControlMgmtNetworkdFile,
+			//nolint:dupword // the management IP and the VIP, as in control_butane.tmpl.yaml
+			Content: fmt.Sprintf("[Match]\nName=%s\nType=ether\n\n[Network]\nAddress=%s\nAddress=%s\nDHCP=no\n"+
+				"IPv6AcceptRA=no\nIPv6SendRA=no\nLLDP=yes\nEmitLLDP=yes\nConfigureWithoutCarrier=yes\n",
+				AirOOBServerMgmtIface, control.Spec.Management.IP, vip),
+		},
+		{
+			Path:    AirControlDummyNetdevFile,
+			Content: "[NetDev]\nName=dummy0\nKind=dummy\n",
+		},
+		{
+			Path: AirControlDummyNetworkFile,
+			Content: fmt.Sprintf("[Match]\nName=dummy0\n\n[Network]\nAddress=%s\n\n[Route]\nGateway=%s\nDestination=0.0.0.0/0\nMetric=42000\n",
+				dummyIP.Masked(), dummyIP.Masked().Addr().Next()),
+		},
+		{
+			Path:    "/etc/hostname",
+			Content: control.Name + "\n",
+		},
+		{
+			Path:    AirControlOptBinProfile,
+			Content: "case \":$PATH:\" in\n*:/opt/bin:*) ;;\n*) export PATH=\"$PATH:/opt/bin\" ;;\nesac\n",
+		},
+	}, nil
+}
+
+// airControlUserKeys returns the file and the commands that add the control default user keys to the
+// authorized_keys of the oob-mgmt-server user, keeping the keys already there; nothing without keys
+func airControlUserKeys(keys []string) ([]AirTopoFileData, []string, error) {
+	content := &strings.Builder{}
+	for _, key := range keys {
+		key = strings.TrimSpace(key)
+		if key == "" || strings.ContainsAny(key, "\r\n") {
+			return nil, nil, fmt.Errorf("invalid control default user authorized key %q", key) //nolint:err113
+		}
+		content.WriteString(key + "\n")
+	}
+	if content.Len() == 0 {
+		return nil, nil, nil
+	}
+
+	authKeys := AirOOBServerUserKeysDir + "/authorized_keys"
+
+	return []AirTopoFileData{{Path: AirControlKeysFile, Content: content.String()}}, []string{
+		fmt.Sprintf("install -d -m 700 -o %[1]s -g %[1]s %[2]s", AirOOBServerUser, AirOOBServerUserKeysDir),
+		fmt.Sprintf("touch %[1]s && chown %[2]s:%[2]s %[1]s && chmod 600 %[1]s", authKeys, AirOOBServerUser),
+		fmt.Sprintf(`while read -r k; do grep -qxF "$k" %[1]s || echo "$k" >> %[1]s; done < %[2]s`, authKeys, AirControlKeysFile),
+	}, nil
+}
+
+type airServerLease struct {
+	Name string
+	MAC  string
+	IP   netip.Addr
+}
+
+// airServersNetwork returns the systemd-networkd config that makes iface the server VLAN gateway: a DHCP server with a
+// static lease for every server and NAT out of the other interfaces
+func airServersNetwork(iface string, gw netip.Prefix, leases []airServerLease) string {
+	b := &strings.Builder{}
+	fmt.Fprintf(b, "[Match]\nName=%s\n\n", iface)
+	fmt.Fprintf(b, "[Network]\nAddress=%s\nDHCPServer=yes\nIPMasquerade=ipv4\nConfigureWithoutCarrier=yes\nLLDP=yes\nEmitLLDP=yes\n\n", gw)
+	fmt.Fprintf(b, "[DHCPServer]\nPoolOffset=%d\nPoolSize=%d\nEmitRouter=yes\nEmitDNS=yes\n", AirServerPoolOffset, AirServerPoolSize)
+	for _, lease := range leases {
+		fmt.Fprintf(b, "\n# %s\n[DHCPServerStaticLease]\nMACAddress=%s\nAddress=%s\n", lease.Name, lease.MAC, lease.IP)
+	}
+
+	return b.String()
+}
+
+// airPortRange returns an NVUE interface range of count swp ports from first, e.g. swp1-5
+func airPortRange(first, count int) string {
+	if count == 1 {
+		return fmt.Sprintf("swp%d", first)
+	}
+
+	return fmt.Sprintf("swp%d-%d", first, first+count-1)
+}
+
+// airLLDPCmd returns the NVUE command prefix for the global LLDP settings of an Air Cumulus image, e.g.
+// cumulus-vx-5.19.0: it moved from service to system in Cumulus 5.15, newer is assumed for unknown versions
+func airLLDPCmd(image string) string {
+	ver := strings.Split(strings.TrimPrefix(image, "cumulus-vx-"), ".")
+	if len(ver) >= 2 {
+		major, errMajor := strconv.Atoi(ver[0])
+		minor, errMinor := strconv.Atoi(ver[1])
+		if errMajor == nil && errMinor == nil && (major < 5 || major == 5 && minor < 15) {
+			return "nv set service lldp"
+		}
+	}
+
+	return "nv set system lldp"
+}
 
 // Air MACs follow the VLAB ones (VLABSwitchMACTmpl and VLABMACTmpl) with the Cumulus Networks OUI: switch boot (eth0)
 // MACs by switch ID and all other interfaces by node ID and port number (eth0 is 0, swpN and ethN are N). Node IDs are
@@ -122,7 +357,14 @@ type AirTopoInstruction struct {
 }
 
 type AirTopoInstructionData struct {
-	Commands []string `json:"commands"`
+	Commands     []string          `json:"commands,omitempty"`      // shell
+	Files        []AirTopoFileData `json:"files,omitempty"`         // file
+	PostCommands []string          `json:"post_commands,omitempty"` // file
+}
+
+type AirTopoFileData struct {
+	Path    string `json:"path"`
+	Content string `json:"content"`
 }
 
 type AirTopoService struct {
@@ -230,6 +472,11 @@ func (c *Config) AirGenerate(ctx context.Context, opts AirOpts) error {
 		return strings.Compare(a.Name, b.Name)
 	})
 
+	// the node running the control node is named after it, so Air's own hostname init sets the name the control
+	// install expects instead of racing the instruction that sets it
+	control := c.Controls[0]
+	oobName := control.Name
+
 	nodeIDs := map[string]int{}
 	for _, server := range servers.Items {
 		nodeIDs[server.Name] = 1 + len(nodeIDs)
@@ -237,19 +484,22 @@ func (c *Config) AirGenerate(ctx context.Context, opts AirOpts) error {
 	for _, sw := range sws.Items {
 		nodeIDs[sw.Name] = 1 + len(nodeIDs)
 	}
-	for _, name := range []string{AirMgmtSwitchName, AirOOBServerName} {
+	for _, name := range []string{AirMgmtSwitchName, oobName} {
 		if _, ok := nodeIDs[name]; ok {
 			return fmt.Errorf("node name %s is reserved for the management network", name) //nolint:err113
 		}
 	}
+	if oobName == AirMgmtSwitchName {
+		return fmt.Errorf("control node name %s is reserved for the management switch", oobName) //nolint:err113
+	}
 	nodeIDs[AirMgmtSwitchName] = 1 + len(nodeIDs)
-	nodeIDs[AirOOBServerName] = 0
+	nodeIDs[oobName] = 0
 	if len(nodeIDs) > 256 || len(sws.Items) > 256 {
 		return fmt.Errorf("too many nodes for Air MACs: %d", len(nodeIDs)) //nolint:err113
 	}
-	if len(sws.Items) > AirMgmtSwitchMaxPorts {
-		return fmt.Errorf("too many switches for the %s management switch: %d, at most %d", //nolint:err113
-			AirMgmtSwitchModel, len(sws.Items), AirMgmtSwitchMaxPorts)
+	if len(sws.Items) > AirMgmtSwitchPortsPerVLAN || len(servers.Items) > AirMgmtSwitchPortsPerVLAN {
+		return fmt.Errorf("too many switches (%d) or servers (%d) for the %s management switch: at most %d each", //nolint:err113
+			len(sws.Items), len(servers.Items), AirMgmtSwitchModel, AirMgmtSwitchPortsPerVLAN)
 	}
 
 	ifaceMAC := func(node, iface string) (string, error) {
@@ -263,6 +513,22 @@ func (c *Config) AirGenerate(ctx context.Context, opts AirOpts) error {
 		}
 
 		return fmt.Sprintf(AirMACTmpl, nodeID, portID), nil
+	}
+
+	// mgmtLink links a node interface to a management switch port
+	mgmtLink := func(node, iface, mac, mgmtPort string) error {
+		mgmtMAC, err := ifaceMAC(AirMgmtSwitchName, mgmtPort)
+		if err != nil {
+			return err
+		}
+		topoIn.Links = append(topoIn.Links, AirTopoLink{
+			Endpoints: []AirTopoLinkEndpoint{
+				{Interface: iface, Node: node, MAC: mac},
+				{Interface: mgmtPort, Node: AirMgmtSwitchName, MAC: mgmtMAC},
+			},
+		})
+
+		return nil
 	}
 
 	for idx := range sws.Items {
@@ -295,22 +561,39 @@ func (c *Config) AirGenerate(ctx context.Context, opts AirOpts) error {
 			Role:    role,
 		})
 
-		// switch management port to the management switch port of the same number (from 1)
-		mgmtPort := fmt.Sprintf("swp%d", idx+1)
-		mgmtMAC, err := ifaceMAC(AirMgmtSwitchName, mgmtPort)
+		if err := mgmtLink(sw.Name, "eth0", sw.Spec.Boot.MAC, fmt.Sprintf("swp%d", AirMgmtSwitchFirstPort+idx)); err != nil {
+			return err
+		}
+	}
+
+	serverSubnet := netip.MustParsePrefix(AirServerSubnet)
+	serverGW := netip.PrefixFrom(serverSubnet.Addr().Next(), serverSubnet.Bits())
+	serverLeases := []airServerLease{}
+	for idx, server := range servers.Items {
+		mac, err := ifaceMAC(server.Name, "eth0")
 		if err != nil {
 			return err
 		}
-		topoIn.Links = append(topoIn.Links, AirTopoLink{
-			Endpoints: []AirTopoLinkEndpoint{
-				{Interface: "eth0", Node: sw.Name, MAC: sw.Spec.Boot.MAC},
-				{Interface: mgmtPort, Node: AirMgmtSwitchName, MAC: mgmtMAC},
-			},
-		})
+		ip := serverSubnet.Addr()
+		for range AirServerFirstLease + idx {
+			ip = ip.Next()
+		}
+		serverLeases = append(serverLeases, airServerLease{Name: server.Name, MAC: mac, IP: ip})
+		if err := mgmtLink(server.Name, "eth0", mac, fmt.Sprintf("swp%d", AirMgmtServerFirstPort+idx)); err != nil {
+			return err
+		}
 	}
 
-	// the management switch only bridges the switch management ports with the oob-mgmt-server, Air runs instructions
+	// the management switch only bridges each VLAN of ports with its oob-mgmt-server port, Air runs instructions
 	// through its agent, which doesn't need the network
+	switchPorts := AirMgmtSwitchUplink
+	if len(sws.Items) > 0 {
+		switchPorts = airPortRange(AirMgmtSwitchFirstPort, len(sws.Items)) + "," + switchPorts
+	}
+	serverPorts := AirMgmtServerUplink
+	if len(servers.Items) > 0 {
+		serverPorts = airPortRange(AirMgmtServerFirstPort, len(servers.Items)) + "," + serverPorts
+	}
 	topoIn.Nodes = append(topoIn.Nodes, AirTopoNode{
 		Name:    AirMgmtSwitchName,
 		NIC:     "virtio",
@@ -322,35 +605,64 @@ func (c *Config) AirGenerate(ctx context.Context, opts AirOpts) error {
 		Model:   AirMgmtSwitchModel,
 		Role:    "mgmt",
 	})
+	userCmds, err := airSwitchUserCmds(c.Fab.Spec.Config.Fabric.DefaultSwitchUsers)
+	if err != nil {
+		return fmt.Errorf("management switch users: %w", err)
+	}
+	setCmds := slices.Concat([]string{
+		// NVUE owns the hostname: an apply without it resets Air's init hostname to "cumulus"
+		"nv set system hostname " + AirMgmtSwitchName,
+	}, userCmds, []string{
+		fmt.Sprintf("nv set bridge domain br_default vlan %d,%d", AirMgmtSwitchVLAN, AirMgmtServerVLAN),
+		fmt.Sprintf("nv set interface %s bridge domain br_default access %d", switchPorts, AirMgmtSwitchVLAN),
+		fmt.Sprintf("nv set interface %s bridge domain br_default access %d", serverPorts, AirMgmtServerVLAN),
+		// on by default, but the management switch is how to find out what's cabled where
+		airLLDPCmd(opts.SwitchOS) + " state enabled",
+		fmt.Sprintf("nv set interface %s,%s lldp state enabled", switchPorts, serverPorts),
+	})
+	checks := []string{"nv config show -o json | grep -q br_default"}
+	for _, name := range slices.Sorted(maps.Keys(c.Fab.Spec.Config.Fabric.DefaultSwitchUsers)) {
+		checks = append(checks, "id -u "+name+" >/dev/null 2>&1")
+	}
+	mgmtFiles := []AirTopoFileData{}
+	if len(servers.Items) > 0 {
+		isolated := make([]string, 0, len(servers.Items))
+		for idx := range servers.Items {
+			isolated = append(isolated, fmt.Sprintf("swp%d", AirMgmtServerFirstPort+idx))
+		}
+		mgmtFiles = append(mgmtFiles, AirTopoFileData{Path: AirMgmtSwitchIsolationPatch, Content: airServerPortIsolation(isolated)})
+		setCmds = append(setCmds, "nv config patch "+AirMgmtSwitchIsolationPatch)
+		for _, port := range isolated {
+			checks = append(checks, "bridge -d link show dev "+port+" | grep -q 'isolated on'")
+		}
+	}
 	topoIn.Instructions = append(topoIn.Instructions, AirTopoInstruction{
 		Node:              AirMgmtSwitchName,
-		Name:              "bridge management ports",
-		Executor:          "shell",
+		Name:              "bridge management VLANs, isolate the servers and enable LLDP",
+		Executor:          "file",
 		RunAgainOnRebuild: true,
 		WaitForNetwork:    false,
 		Data: AirTopoInstructionData{
-			Commands: []string{
-				"until nv show system >/dev/null 2>&1; do sleep 5; done",
-				"nv set interface " + fmt.Sprintf(AirMgmtBridgeIfacesFmt, max(len(sws.Items), 1)) + " bridge domain br_default",
-				"nv config apply -y",
-			},
+			Files: append([]AirTopoFileData{{Path: AirMgmtSwitchScript, Content: airMgmtSwitchScript(setCmds, checks)}}, mgmtFiles...),
+			// Air marks the instruction complete unless this fails, and the log is the only record of what happened
+			PostCommands: []string{"bash " + AirMgmtSwitchScript + " >" + AirMgmtSwitchScriptLog + " 2>&1"},
 		},
 	})
 
-	oobExtMAC, err := ifaceMAC(AirOOBServerName, AirOOBServerExtIface)
+	oobExtMAC, err := ifaceMAC(oobName, AirOOBServerExtIface)
 	if err != nil {
 		return err
 	}
-	oobMgmtMAC, err := ifaceMAC(AirOOBServerName, AirOOBServerMgmtIface)
+	oobMgmtMAC, err := ifaceMAC(oobName, AirOOBServerMgmtIface)
 	if err != nil {
 		return err
 	}
-	uplinkMAC, err := ifaceMAC(AirMgmtSwitchName, AirMgmtSwitchUplink)
+	oobServersMAC, err := ifaceMAC(oobName, AirOOBServerServersIface)
 	if err != nil {
 		return err
 	}
 	topoIn.Nodes = append(topoIn.Nodes, AirTopoNode{
-		Name:    AirOOBServerName,
+		Name:    oobName,
 		NIC:     "virtio",
 		CPU:     8,
 		Memory:  8192,
@@ -358,22 +670,73 @@ func (c *Config) AirGenerate(ctx context.Context, opts AirOpts) error {
 		OS:      AirOOBServerOS,
 		OOB:     true,
 	})
+	if err := mgmtLink(oobName, AirOOBServerMgmtIface, oobMgmtMAC, AirMgmtSwitchUplink); err != nil {
+		return err
+	}
+	if err := mgmtLink(oobName, AirOOBServerServersIface, oobServersMAC, AirMgmtServerUplink); err != nil {
+		return err
+	}
 	topoIn.Links = append(topoIn.Links,
 		AirTopoLink{
 			Endpoints: []AirTopoLinkEndpoint{
-				{Interface: AirMgmtSwitchUplink, Node: AirMgmtSwitchName, MAC: uplinkMAC},
-				{Interface: AirOOBServerMgmtIface, Node: AirOOBServerName, MAC: oobMgmtMAC},
-			},
-		},
-		AirTopoLink{
-			Endpoints: []AirTopoLinkEndpoint{
-				{Interface: AirOOBServerExtIface, Node: AirOOBServerName, MAC: oobExtMAC},
+				{Interface: AirOOBServerExtIface, Node: oobName, MAC: oobExtMAC},
 			},
 			Outbound: true,
 		},
 	)
+	controlFiles, err := airControlHostFiles(control, c.Fab.Spec.Config.Control.VIP)
+	if err != nil {
+		return err
+	}
+	keyFiles, keyCmds, err := airControlUserKeys(c.Fab.Spec.Config.Control.DefaultUser.AuthorizedKeys)
+	if err != nil {
+		return err
+	}
+	controlFiles = append(controlFiles, keyFiles...)
+	topoIn.Instructions = append(topoIn.Instructions, AirTopoInstruction{
+		Node:              oobName,
+		Name:              airOOBServerInstructName,
+		Executor:          "file",
+		RunAgainOnRebuild: true,
+		WaitForNetwork:    false,
+		Data: AirTopoInstructionData{
+			Files: append(controlFiles, AirTopoFileData{
+				Path:    AirServerNetworkdFile,
+				Content: airServersNetwork(AirOOBServerServersIface, serverGW, serverLeases),
+			}),
+			PostCommands: slices.Concat([]string{
+				"mkdir -p /opt/bin",
+				"hostnamectl set-hostname " + control.Name,
+				fmt.Sprintf("grep -qx '127.0.0.1 %[1]s' /etc/hosts || echo '127.0.0.1 %[1]s' >> /etc/hosts", control.Name),
+			}, keyCmds, []string{
+				// Air's image runs isc-dhcp-server, which would answer the switches before the control node does
+				"systemctl disable --now isc-dhcp-server isc-dhcp-server6 || true",
+				"systemctl enable --now systemd-networkd",
+				"networkctl reload",
+				"networkctl reconfigure " + AirOOBServerMgmtIface + " " + AirOOBServerServersIface,
+			}),
+		},
+	})
+	for _, lease := range serverLeases {
+		topoIn.Instructions = append(topoIn.Instructions, AirTopoInstruction{
+			Node:              lease.Name,
+			Name:              airServerMgmtInstructName,
+			Executor:          "file",
+			RunAgainOnRebuild: true,
+			WaitForNetwork:    false,
+			Data: AirTopoInstructionData{
+				Files: []AirTopoFileData{{Path: AirServerNetworkdFileServer, Content: airServerMgmtNetwork(lease.MAC)}},
+				PostCommands: []string{
+					// the image runs lldpd too, announcing the hostname from before Air's init renamed the server
+					"systemctl disable --now lldpd || true",
+					"networkctl reload",
+					"networkctl reconfigure eth0",
+				},
+			},
+		})
+	}
 	topoIn.Services = append(topoIn.Services, AirTopoService{
-		Node:        AirOOBServerName,
+		Node:        oobName,
 		Interface:   AirOOBServerExtIface,
 		Name:        "ssh",
 		NodePort:    22,
@@ -419,10 +782,10 @@ func (c *Config) AirGenerate(ctx context.Context, opts AirOpts) error {
 	}
 
 	for _, server := range servers.Items {
-		// servers aren't on the management network
+		// servers get their (eth0) address on the server VLAN, not from the control node
 		topoIn.Nodes = append(topoIn.Nodes, AirTopoNode{
 			Name:    server.Name,
-			NIC:     "e1000",
+			NIC:     "virtio",
 			CPU:     1,
 			Memory:  1024,
 			Storage: 10,
