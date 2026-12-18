@@ -168,7 +168,13 @@ jobs:
             echo "Waiting for Docker... ${i}s"
             sleep 1
           done
-          docker info
+          if ! docker info; then
+            echo "::group::dind dockerd log (/run/docker/dockerd.log)"
+            ls -la /run/docker 2>&1 || true
+            cat /run/docker/dockerd.log 2>&1 || true
+            echo "::endgroup::"
+            exit 1
+          fi
 
       - name: Inputs summary
         run: |
