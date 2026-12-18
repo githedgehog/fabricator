@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -148,6 +149,42 @@ func WaitOutlet(ctx context.Context, pduIP, username, password string, outletID 
 		case <-time.After(time.Second):
 		}
 	}
+}
+
+// a cycle switches the outlet off for the short off Delay (5s by default), so the off state is seen well before that
+const cycleOffTimeout = 4 * time.Second
+
+// held across the cycle requests and off waits of one switch, so concurrent callers (reinstall retries) cycle one
+// outlet at a time and cannot cycle another switch between the outlets of a switch with several PSUs
+var cycleMu sync.Mutex
+
+// PDUOutlet is an outlet on a PDU
+type PDUOutlet struct {
+	PDU string
+	ID  int
+}
+
+// CycleOutlets cycles the outlets of one switch in order and waits for each to read off before the next, so the next
+// outlet is only cycled after this one switched: back to back cycle requests can leave a NETIO outlet rejecting every
+// change until the PDU is restarted
+func CycleOutlets(ctx context.Context, username, password string, outlets []PDUOutlet) error {
+	cycleMu.Lock()
+	defer cycleMu.Unlock()
+
+	for _, outlet := range outlets {
+		if err := ControlOutlet(ctx, outlet.PDU, username, password, outlet.ID, ActionCycle); err != nil {
+			return fmt.Errorf("cycling outlet %d on PDU %s: %w", outlet.ID, outlet.PDU, err)
+		}
+
+		waitCtx, cancel := context.WithTimeout(ctx, cycleOffTimeout)
+		err := WaitOutlet(waitCtx, outlet.PDU, username, password, outlet.ID, ActionOff)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("PDU %s accepted the cycle of outlet %d but did not switch it off: %w", outlet.PDU, outlet.ID, err)
+		}
+	}
+
+	return nil
 }
 
 // GetPDUName queries the PDU for its name.
