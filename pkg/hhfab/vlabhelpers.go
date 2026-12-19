@@ -1118,6 +1118,7 @@ func powerSwitch(ctx context.Context, sw *wiringapi.Switch, action pdu.Action, u
 		return fmt.Errorf("no power info found for switch: %s", sw.Name) //nolint:err113
 	}
 
+	cycle := []pdu.PDUOutlet{}
 	for psuName, url := range powerInfo {
 		outletID, err := pdu.ExtractOutletID(url)
 		if err != nil {
@@ -1129,14 +1130,22 @@ func powerSwitch(ctx context.Context, sw *wiringapi.Switch, action pdu.Action, u
 		}
 
 		slog.Info("Calling PDU API", "switch", sw.Name, "psu", psuName, "pduIP", pduIP, "outletID", outletID, "action", action)
+		if action == pdu.ActionCycle {
+			cycle = append(cycle, pdu.PDUOutlet{PDU: pduIP, ID: outletID})
+
+			continue
+		}
 		if err := pdu.ControlOutlet(ctx, pduIP, username, password, outletID, action); err != nil {
 			return fmt.Errorf("failed to power %s switch %s %s: %w", action, sw.Name, psuName, err)
 		}
-		if action == pdu.ActionCycle {
-			continue
-		}
 		if err := pdu.WaitOutlet(ctx, pduIP, username, password, outletID, action); err != nil {
 			return fmt.Errorf("checking switch %s %s is powered %s: %w", sw.Name, psuName, action, err)
+		}
+	}
+
+	if len(cycle) > 0 {
+		if err := pdu.CycleOutlets(ctx, username, password, cycle); err != nil {
+			return fmt.Errorf("failed to power %s switch %s: %w", action, sw.Name, err)
 		}
 	}
 
