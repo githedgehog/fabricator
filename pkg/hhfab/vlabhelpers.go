@@ -527,7 +527,7 @@ func (c *Config) VLABSwitchReinstall(ctx context.Context, opts SwitchReinstallOp
 					ctx, cancel := context.WithCancel(ctx)
 					defer cancel()
 
-					args := []string{sw.Name}
+					args := []string{script, sw.Name}
 					if opts.Mode == ReinstallModeReboot {
 						args = append(args, opts.SwitchUsername, opts.SwitchPassword)
 					}
@@ -539,7 +539,9 @@ func (c *Config) VLABSwitchReinstall(ctx context.Context, opts SwitchReinstallOp
 					}
 					args = append(args, "-v")
 
-					cmd := exec.CommandContext(ctx, script, args...)
+					// run via expect, not the script itself: a process forked elsewhere in hhfab while the script was
+					// written can still hold it open for writing, and exec of the script then fails with text file busy
+					cmd := exec.CommandContext(ctx, VLABCmdExpect, args...)
 					cmd.Stdout = logutil.NewSink(ctx, slog.Debug, sw.Name+": ")
 					cmd.Stderr = logutil.NewSink(ctx, slog.Debug, sw.Name+": ")
 
