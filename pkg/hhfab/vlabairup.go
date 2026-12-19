@@ -30,7 +30,7 @@ const (
 	// AirTokenEnv holds the Air API key, sent as a bearer token; it's never written to the work dir
 	AirTokenEnv = "HHFAB_AIR_TOKEN" //nolint:gosec
 
-	// where the control node install runs on the Air node running the control node
+	// where the control node install runs on the control node
 	AirInstallDir  = "/home/" + AirOOBServerUser + "/hhfab-air"
 	AirInstallUnit = "hh-install"
 
@@ -259,7 +259,8 @@ func shellQuote(s string) string {
 }
 
 // AirUp imports the generated topology into Air, starts it, waits for the control node host to be prepared, then
-// uploads this hhfab with the Air config and wiring to it and installs the control node there over SSH
+// uploads this hhfab with the Air config and wiring to it and installs the control node there over SSH through the
+// oob-mgmt-server
 func (c *Config) AirUp(ctx context.Context, opts AirOpts) error {
 	api, err := newAirAPI(opts.API, opts.Token)
 	if err != nil {
@@ -323,24 +324,30 @@ func (c *Config) AirUp(ctx context.Context, opts AirOpts) error {
 	if err != nil {
 		return err
 	}
-	controlID := ""
+	nodeIDs := map[string]string{}
 	for _, node := range nodes {
-		if node.Name == controlName {
-			controlID = node.ID
+		nodeIDs[node.Name] = node.ID
+	}
+	for _, name := range []string{controlName, AirOOBServerName} {
+		if nodeIDs[name] == "" {
+			return fmt.Errorf("%w: no node %s in the simulation", ErrAir, name)
 		}
 	}
-	if controlID == "" {
-		return fmt.Errorf("%w: no node %s in the simulation", ErrAir, controlName)
-	}
 
-	// the control node instruction installs the VLAB SSH key and sets up the host the install needs
-	if err := airWait(ctx, airStartTimeout, "the control node host", func(ctx context.Context) (bool, error) {
+	// their instructions install the VLAB SSH key, set up the control node host and the server VLAN it's reached on
+	if err := airWait(ctx, airStartTimeout, "the control node host and the oob-mgmt-server", func(ctx context.Context) (bool, error) {
 		instrs, err := api.instructions(ctx, sim.ID)
 		if err != nil {
 			return false, err
 		}
+		for _, name := range []string{AirOOBServerName, controlName} {
+			done, err := airInstructionsDone(instrs, nodeIDs[name])
+			if err != nil || !done {
+				return false, err
+			}
+		}
 
-		return airInstructionsDone(instrs, controlID)
+		return true, nil
 	}); err != nil {
 		return err
 	}
@@ -359,10 +366,19 @@ func (c *Config) AirUp(ctx context.Context, opts AirOpts) error {
 	if sshSvc == nil {
 		return fmt.Errorf("%w: no SSH service address in the simulation", ErrAir)
 	}
-	slog.Info("Control node SSH", "command", fmt.Sprintf("ssh -i %s -p %d %s@%s", keyPath, sshSvc.WorkerPort, AirOOBServerUser, sshSvc.WorkerFQDN))
+	// the control node is reached through the oob-mgmt-server, on the server VLAN
+	controlIP := airServerVLANAddr(AirControlLease).String()
+	slog.Info("oob-mgmt-server SSH", "command", fmt.Sprintf("ssh -i %s -p %d %s@%s", keyPath, sshSvc.WorkerPort, AirOOBServerUser, sshSvc.WorkerFQDN))
+	slog.Info("Control node SSH", "command", fmt.Sprintf("ssh -i %s -J %s@%s:%d %s@%s", keyPath,
+		AirOOBServerUser, sshSvc.WorkerFQDN, sshSvc.WorkerPort, AirOOBServerUser, controlIP))
 
 	ssh := &sshutil.Config{
 		Remote: sshutil.Remote{
+			User: AirOOBServerUser,
+			Host: controlIP,
+			Port: 22,
+		},
+		Proxy: &sshutil.Remote{
 			User: AirOOBServerUser,
 			Host: sshSvc.WorkerFQDN,
 			Port: uint(sshSvc.WorkerPort),
