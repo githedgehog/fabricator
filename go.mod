@@ -43,7 +43,7 @@ require (
 	go.githedgehog.com/fabric v0.148.2
 	go.githedgehog.com/libmeta v0.4.0
 	go.podman.io/image/v5 v5.42.1
-	golang.org/x/crypto v0.61.0
+	golang.org/x/crypto v0.62.0
 	golang.org/x/mod v0.44.0
 	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.51.0
