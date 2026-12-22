@@ -315,6 +315,48 @@ EmitLLDP=yes
 	return nil
 }
 
+// waitForDocker blocks until the docker daemon answers or the context is done. Docker is socket activated, but it can
+// still refuse connections while it starts, so the toolbox commands wait for it instead of failing on the first call.
+func waitForDocker(ctx context.Context) error {
+	for {
+		cmd := exec.CommandContext(ctx, "docker", "version", "--format", "{{.Server.Version}}")
+		cmd.Stderr = logutil.NewSink(ctx, slog.Debug, "docker-version: ")
+		err := cmd.Run()
+		if err == nil {
+			return nil
+		}
+
+		slog.Debug("Waiting for docker", "err", err)
+
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("docker still unreachable: %w (last error: %w)", ctx.Err(), err)
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
+// logDockerDiagnostics logs the state of the docker units into the install output, which is the only place that
+// survives a failed install: the VM is usually gone before the show-tech can be collected.
+func logDockerDiagnostics(ctx context.Context) {
+	// the install context may already be expired, which is usually why this runs
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+
+	for _, args := range [][]string{
+		{"systemctl", "status", "--no-pager", "-l", "docker.socket", "docker.service", "containerd.service"},
+		{"journalctl", "-b", "--no-pager", "-o", "short-precise", "-u", "docker.socket", "-u", "docker.service", "-u", "containerd.service", "-u", "systemd-sysext.service"},
+		{"systemd-sysext", "status"},
+		{"ls", "-l", "/var/run/docker.sock"},
+	} {
+		cmd := exec.CommandContext(ctx, args[0], args[1:]...) //nolint:gosec
+		cmd.Stdout = logutil.NewSink(ctx, slog.Warn, "diag-"+args[0]+": ")
+		cmd.Stderr = logutil.NewSink(ctx, slog.Warn, "diag-"+args[0]+": ")
+		// failing is expected here, e.g. systemctl status exits non-zero for inactive units
+		_ = cmd.Run()
+	}
+}
+
 func installToolbox(ctx context.Context, f fabapi.Fabricator) error {
 	if ubuntu, err := isUbuntu(); err == nil && ubuntu {
 		// TODO do something on ubuntu
@@ -333,30 +375,22 @@ func installToolbox(ctx context.Context, f fabapi.Fabricator) error {
 
 	slog.Info("Installing toolbox", "image", image)
 
-	// docker is socket activated, but the first call can still fail while dockerd is starting, so retry the load
-	// until the timeout; the archive is tagged as latest, tag it as the versioned registry image so it can be pulled
-	// if missing
+	if err := waitForDocker(ctx); err != nil {
+		logDockerDiagnostics(ctx)
+
+		return fmt.Errorf("waiting for docker: %w", err)
+	}
+
+	// the archive is tagged as latest, tag it as the versioned registry image so it can be pulled if missing
 	archiveImage := flatcar.ToolboxImage + ":" + flatcar.ToolboxTag
 	for _, args := range [][]string{{"load", "-i", flatcar.ToolboxArchiveBin}, {"tag", archiveImage, image}, {"rmi", archiveImage}} {
-		for attempt := 1; attempt < 10; attempt++ {
-			cmd := exec.CommandContext(ctx, "docker", args...)
-			cmd.Stdout = logutil.NewSink(ctx, slog.Debug, "docker-"+args[0]+": ")
-			cmd.Stderr = logutil.NewSink(ctx, slog.Debug, "docker-"+args[0]+": ")
-			err := cmd.Run()
-			if err == nil {
-				break
-			}
-			if args[0] != "load" {
-				return fmt.Errorf("docker %s: %w", args[0], err)
-			}
+		cmd := exec.CommandContext(ctx, "docker", args...)
+		cmd.Stdout = logutil.NewSink(ctx, slog.Debug, "docker-"+args[0]+": ")
+		cmd.Stderr = logutil.NewSink(ctx, slog.Debug, "docker-"+args[0]+": ")
+		if err := cmd.Run(); err != nil {
+			logDockerDiagnostics(ctx)
 
-			slog.Debug("Retrying docker load", "attempt", attempt, "err", err)
-
-			select {
-			case <-ctx.Done():
-				return fmt.Errorf("docker %s: %w", args[0], err)
-			case <-time.After(5 * time.Second):
-			}
+			return fmt.Errorf("docker %s: %w", args[0], err)
 		}
 	}
 
