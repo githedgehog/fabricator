@@ -246,6 +246,19 @@ no host `vtysh`, so all FRR commands run via `docker exec frr vtysh`.
 
 - **System**: kernel version, OS release, interfaces, routes (all tables),
   ARP/ND neighbors
+- **Flow state**: collection time (UTC), `conntrack -L` with flow start times,
+  `conntrack -S`, `iptables-save -c`. For a server's connection to the internet:
+  `SYN_SENT` with `[UNREPLIED]` means the SYN was routed to `enp2s0` and no
+  reply was seen, but not that the SYN left the VM: if the neighbor entry of the
+  next hop is `INCOMPLETE` or `FAILED`, it may not have; `CLOSE` without
+  `[UNREPLIED]` after a curl timeout means a reply came back and the connection
+  was then reset, but not when the reply came: it was late, or it was lost
+  between the VM and the server; `SYN_RECV` means the SYN-ACK came back but the
+  server's ACK did not arrive; no entry means the SYN did not arrive, was
+  dropped before leaving, or the entry expired (120 s without a reply, 10 s
+  after an RST)
+- **Counters**: `ip -s -s link`, `ethtool -S` (nonzero only), `nstat -as`, all
+  cumulative since boot
 - **FRR container**: `docker ps -a`, `frr.service`/`frr-reload.service`
   status, `journalctl -u frr.service`, `docker logs frr`, and the FRR debug
   log itself (`/var/run/frr/frr.log`, read via `docker exec` since the file

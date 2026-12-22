@@ -349,6 +349,9 @@ systemd:
         ExecStart=/usr/bin/sysctl -w net.netfilter.nf_conntrack_tcp_timeout_established=3600
         ExecStart=/usr/bin/sysctl -w net.netfilter.nf_conntrack_tcp_be_liberal=1
 
+        # Record flow start times, the show-tech prints them
+        ExecStart=/usr/bin/sysctl -w net.netfilter.nf_conntrack_timestamp=1
+
         RemainAfterExit=yes
 
         [Install]
