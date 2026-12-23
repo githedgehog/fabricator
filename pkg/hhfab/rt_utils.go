@@ -208,6 +208,12 @@ func execConfigCmd(ctx context.Context, ssh *sshutil.Config, swName string, cmds
 	return nil
 }
 
+// virtualSwitches tells the checks that run outside a connectivity test whether
+// any switch is virtual, see TestConnectivityOpts.virtualSwitches.
+func (testCtx *VPCPeeringTestCtx) virtualSwitches() bool {
+	return testCtx.skipFlags.SonicVS || testCtx.skipFlags.CumulusVX
+}
+
 func (testCtx *VPCPeeringTestCtx) getSSH(ctx context.Context, nodeName string) (*sshutil.Config, error) {
 	return testCtx.vlabCfg.SSH(ctx, testCtx.vlab, nodeName)
 }

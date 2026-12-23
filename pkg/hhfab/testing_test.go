@@ -6,6 +6,7 @@ package hhfab
 import (
 	"fmt"
 	"net/netip"
+	"os"
 	"slices"
 	"testing"
 	"time"
@@ -390,6 +391,163 @@ rtt min/avg/max/mdev = 0.611/0.912/1.308/0.251 ms
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			require.Equal(t, test.expected, parsePingLostSeqs(test.stdout, test.sent))
+		})
+	}
+}
+
+func TestParsePingDuplicates(t *testing.T) {
+	// Real `ping -i 0.5 -c 5 -W 1 -D -O` stdout from a scheduled Cumulus VX run,
+	// pasted verbatim from its "Ping result" debug line: every reply but the last
+	// arrived twice.
+	const duplicated = `PING 10.0.2.3 (10.0.2.3) 56(84) bytes of data.
+[1796799397.997713] 64 bytes from 10.0.2.3: icmp_seq=1 ttl=63 time=1.32 ms
+[1796799397.999452] 64 bytes from 10.0.2.3: icmp_seq=1 ttl=62 time=1.86 ms (DUP!)
+[1796799398.498177] 64 bytes from 10.0.2.3: icmp_seq=2 ttl=63 time=1.09 ms
+[1796799398.498207] 64 bytes from 10.0.2.3: icmp_seq=2 ttl=62 time=1.09 ms (DUP!)
+[1796799398.998597] 64 bytes from 10.0.2.3: icmp_seq=3 ttl=63 time=0.812 ms
+[1796799398.998613] 64 bytes from 10.0.2.3: icmp_seq=3 ttl=62 time=0.812 ms (DUP!)
+[1796799399.506614] 64 bytes from 10.0.2.3: icmp_seq=4 ttl=63 time=1.11 ms
+[1796799399.506627] 64 bytes from 10.0.2.3: icmp_seq=4 ttl=62 time=1.11 ms (DUP!)
+[1796799400.007109] 64 bytes from 10.0.2.3: icmp_seq=5 ttl=63 time=0.927 ms
+--- 10.0.2.3 ping statistics ---
+5 packets transmitted, 5 received, +4 duplicates, 0% packet loss, time 2010ms
+rtt min/avg/max/mdev = 0.812/1.125/1.863/0.302 ms
+`
+
+	// Derived from the capture above: the same exchange without the duplicates.
+	const clean = `PING 10.0.2.3 (10.0.2.3) 56(84) bytes of data.
+[1796799397.997713] 64 bytes from 10.0.2.3: icmp_seq=1 ttl=63 time=1.32 ms
+[1796799398.498177] 64 bytes from 10.0.2.3: icmp_seq=2 ttl=63 time=1.09 ms
+[1796799398.998597] 64 bytes from 10.0.2.3: icmp_seq=3 ttl=63 time=0.812 ms
+[1796799399.506614] 64 bytes from 10.0.2.3: icmp_seq=4 ttl=63 time=1.11 ms
+[1796799400.007109] 64 bytes from 10.0.2.3: icmp_seq=5 ttl=63 time=0.927 ms
+--- 10.0.2.3 ping statistics ---
+5 packets transmitted, 5 received, 0% packet loss, time 2010ms
+rtt min/avg/max/mdev = 0.812/1.096/1.32/0.172 ms
+`
+
+	// Derived, loss and duplicates together: the duplicates field sits between received
+	// and the loss percentage, and a seq duplicated twice is listed once.
+	const lostAndDuplicated = `PING 10.0.2.3 (10.0.2.3) 56(84) bytes of data.
+[1796799397.997713] 64 bytes from 10.0.2.3: icmp_seq=1 ttl=63 time=1.32 ms
+[1796799397.999452] 64 bytes from 10.0.2.3: icmp_seq=1 ttl=62 time=1.86 ms (DUP!)
+[1796799397.999460] 64 bytes from 10.0.2.3: icmp_seq=1 ttl=62 time=1.87 ms (DUP!)
+[1796799398.998597] no answer yet for icmp_seq=2
+[1796799398.998597] 64 bytes from 10.0.2.3: icmp_seq=3 ttl=63 time=0.812 ms
+--- 10.0.2.3 ping statistics ---
+3 packets transmitted, 2 received, +2 duplicates, 33.3333% packet loss, time 1010ms
+`
+
+	for _, test := range []struct {
+		name          string
+		stdout        string
+		expectedCount int
+		expectedSeqs  []int
+	}{
+		{name: "duplicated", stdout: duplicated, expectedCount: 4, expectedSeqs: []int{1, 2, 3, 4}},
+		{name: "clean", stdout: clean},
+		{name: "lost and duplicated", stdout: lostAndDuplicated, expectedCount: 2, expectedSeqs: []int{1}},
+		{name: "no output", stdout: ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			count, seqs := parsePingDuplicates(test.stdout)
+			require.Equal(t, test.expectedCount, count)
+			require.Equal(t, test.expectedSeqs, seqs)
+		})
+	}
+}
+
+func TestPingVerdict(t *testing.T) {
+	// The counts of the duplicated capture in TestParsePingDuplicates.
+	duplicated := PingError{Sent: 5, Received: 5, Duplicates: 4, DupSeqs: []int{1, 2, 3, 4}}
+	clean := PingError{Sent: 5, Received: 5}
+
+	for _, test := range []struct {
+		name            string
+		pe              PingError
+		reachable       bool
+		virtualSwitches bool
+		expected        string
+	}{
+		{name: "duplicated on hardware", pe: duplicated, reachable: true, expected: "should be reachable but ping got duplicate replies"},
+		{name: "duplicated on virtual switches", pe: duplicated, reachable: true, virtualSwitches: true},
+		{name: "clean on hardware", pe: clean, reachable: true},
+		{name: "clean on virtual switches", pe: clean, reachable: true, virtualSwitches: true},
+		{name: "duplicated but denied on hardware", pe: duplicated, expected: "should not be reachable but ping succeeded"},
+		{name: "duplicated but denied on virtual switches", pe: duplicated, virtualSwitches: true, expected: "should not be reachable but ping succeeded"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			require.Equal(t, test.expected, pingVerdict(&test.pe, nil, Reachability{Reachable: test.reachable}, test.virtualSwitches))
+		})
+	}
+}
+
+func TestUDPReportDuplicated(t *testing.T) {
+	// Real client report of the UDP probe command against a VLAB path that
+	// delivered every datagram twice (iperf 3.21).
+	data, err := os.ReadFile("testdata/iperf3-udp-client-duplicated.json")
+	require.NoError(t, err)
+
+	report, err := parseIPerf3Report(data)
+	require.NoError(t, err)
+
+	sent, rcvd, duplicated := udpReportDuplicated(report)
+	require.True(t, duplicated)
+	require.Equal(t, int64(376000), sent)
+	require.Equal(t, int64(752000), rcvd)
+
+	// Derived from the report above: every datagram received once, then some lost.
+	for _, test := range []struct {
+		name string
+		rcvd int64
+	}{
+		{name: "clean", rcvd: 376000},
+		{name: "lossy", rcvd: 300000},
+		{name: "nothing received", rcvd: 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			clean := *report
+			clean.End.SumReceived.Bytes = test.rcvd
+			_, _, duplicated := udpReportDuplicated(&clean)
+			require.False(t, duplicated)
+		})
+	}
+}
+
+func TestUDPProbeVerdict(t *testing.T) {
+	// Real client report of a UDP probe whose every datagram arrived twice, see TestUDPReportDuplicated.
+	data, err := os.ReadFile("testdata/iperf3-udp-client-duplicated.json")
+	require.NoError(t, err)
+	duplicated, err := parseIPerf3Report(data)
+	require.NoError(t, err)
+
+	// Derived from the report above: every datagram received once.
+	clean := *duplicated
+	clean.End.SumReceived.Bytes = clean.End.SumSent.Bytes
+	clean.End.Sum.LostPackets = 0
+	clean.End.Sum.LostPercent = 0
+
+	const dupMsg = "the server received duplicates: 752000 bytes received for 376000 sent"
+	for _, test := range []struct {
+		name            string
+		report          *iperf3Report
+		reachable       bool
+		virtualSwitches bool
+		expected        string
+	}{
+		{name: "duplicated on hardware", report: duplicated, reachable: true, expected: dupMsg},
+		{name: "duplicated on virtual switches", report: duplicated, reachable: true, virtualSwitches: true},
+		{name: "clean on hardware", report: &clean, reachable: true},
+		{name: "clean on virtual switches", report: &clean, reachable: true, virtualSwitches: true},
+		{name: "duplicated but denied on hardware", report: duplicated, expected: dupMsg},
+		{
+			name: "duplicated but denied on virtual switches", report: duplicated, virtualSwitches: true,
+			expected: "should not be reachable but UDP datagrams were delivered (server received 752000 bytes, with duplicates)",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ie := &IperfError{Source: "server-01", Destination: "10.0.3.2:5201"}
+			require.Equal(t, test.expected, udpProbeVerdict(ie, test.report, Reachability{Reachable: test.reachable}, test.virtualSwitches))
 		})
 	}
 }
