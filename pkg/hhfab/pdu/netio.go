@@ -150,6 +150,77 @@ func WaitOutlet(ctx context.Context, pduIP, username, password string, outletID 
 	}
 }
 
+// a cycle switches the outlet off for the short off Delay (5s by default), so the off state is seen well before that
+const cycleOffTimeout = 4 * time.Second
+
+// held across the cycle requests and off waits of one switch, so concurrent callers (reinstall retries) cycle one
+// outlet at a time and cannot cycle another switch between the outlets of a switch with several PSUs
+var cycleSem = make(chan struct{}, 1)
+
+// a PDU rejects any change to an outlet during the short off Delay (5s by default) of its cycle, plus a margin
+const cycleInterval = 6 * time.Second
+
+// when the PDU last accepted a cycle of the outlet, guarded by cycleSem
+var lastCycle = map[PDUOutlet]time.Time{}
+
+// PDUOutlet is an outlet on a PDU
+type PDUOutlet struct {
+	PDU string
+	ID  int
+}
+
+// CycleOutlets cycles the outlets of one switch in order and waits for each to read off before the next, so the next
+// outlet is only cycled after this one switched: back to back cycle requests can leave a NETIO outlet rejecting every
+// change until the PDU is restarted. It fails if the outlets are not confirmed off all at the same time, as the switch may
+// then have kept power.
+func CycleOutlets(ctx context.Context, username, password string, outlets []PDUOutlet) error {
+	select {
+	case cycleSem <- struct{}{}:
+		defer func() { <-cycleSem }()
+	case <-ctx.Done():
+		return fmt.Errorf("waiting to cycle outlets: %w", ctx.Err())
+	}
+
+	// wait for all outlets before the first request, as a wait between them could let the first one switch back on
+	wait := time.Duration(0)
+	for _, outlet := range outlets {
+		wait = max(wait, time.Until(lastCycle[outlet].Add(cycleInterval)))
+	}
+	select {
+	case <-time.After(wait):
+	case <-ctx.Done():
+		return fmt.Errorf("waiting to cycle outlets again: %w", ctx.Err())
+	}
+
+	for _, outlet := range outlets {
+		if err := ControlOutlet(ctx, outlet.PDU, username, password, outlet.ID, ActionCycle); err != nil {
+			return fmt.Errorf("cycling outlet %d on PDU %s: %w", outlet.ID, outlet.PDU, err)
+		}
+		lastCycle[outlet] = time.Now()
+
+		waitCtx, cancel := context.WithTimeout(ctx, cycleOffTimeout)
+		err := WaitOutlet(waitCtx, outlet.PDU, username, password, outlet.ID, ActionOff)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("PDU %s accepted the cycle of outlet %d but did not switch it off: %w", outlet.PDU, outlet.ID, err)
+		}
+	}
+
+	// an outlet that still reads off after the last one read off was off together with it
+	for idx := range len(outlets) - 1 {
+		outlet := outlets[idx]
+
+		waitCtx, cancel := context.WithTimeout(ctx, cycleOffTimeout)
+		err := WaitOutlet(waitCtx, outlet.PDU, username, password, outlet.ID, ActionOff)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("outlet %d on PDU %s not confirmed off together with the other outlets, switch may not have lost power: %w", outlet.ID, outlet.PDU, err)
+		}
+	}
+
+	return nil
+}
+
 // GetPDUName queries the PDU for its name.
 func GetPDUName(ctx context.Context, pduIP, username, password string) (string, error) {
 	url := fmt.Sprintf("http://%s/netio.json", pduIP)
