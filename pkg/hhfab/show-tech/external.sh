@@ -32,6 +32,33 @@ OUTPUT_FILE="/tmp/show-tech.log"
 } >> "$OUTPUT_FILE" 2>&1
 
 # ---------------------------
+# Flow state + counters
+# ---------------------------
+# Collected early: an unanswered SYN stays in the connection tracking table for
+# 120 s, a flow closed by RST only for 10 s.
+{
+  echo -e "\n=== flow state collection time ==="
+  date -u +"%Y-%m-%dT%H:%M:%S.%3NZ"
+  echo -e "\n=== conntrack -L ==="
+  sudo conntrack -L -o ktimestamp
+  echo -e "\n=== conntrack -S ==="
+  sudo conntrack -S
+  echo -e "\n=== iptables-save -c ==="
+  sudo iptables-save -c
+  echo -e "\n=== Interface Statistics (ip -s -s link) ==="
+  ip -s -s link show
+  echo -e "\n=== NIC Statistics (ethtool -S, nonzero only) ==="
+  for dev in /sys/class/net/*/device; do
+    [ -e "$dev" ] || continue
+    nic=$(basename "$(dirname "$dev")")
+    echo "--- $nic ---"
+    ethtool -S "$nic" | awk -F: 'NF==2 && $2+0 != 0 {print}'
+  done
+  echo -e "\n=== Protocol counters (nstat -as) ==="
+  nstat -as
+} >> "$OUTPUT_FILE" 2>&1
+
+# ---------------------------
 # FRR container + service
 # ---------------------------
 {
