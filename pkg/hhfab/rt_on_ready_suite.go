@@ -382,8 +382,14 @@ func newOnReadyTest(ctx context.Context, testCtx *VPCPeeringTestCtx, _ *Connecti
 				},
 			},
 		}
-		att1 := makeVPCAttachment(vpcAServer1.conn.Name, vpcAName, "subnet-01")
-		att2 := makeVPCAttachment(vpcAServer2.conn.Name, vpcAName, "subnet-02")
+		att1, err := makeVPCAttachment(&vpcAServer1.conn, nil, vpcAName, "subnet-01")
+		if err != nil {
+			return false, nil, err
+		}
+		att2, err := makeVPCAttachment(&vpcAServer2.conn, nil, vpcAName, "subnet-02")
+		if err != nil {
+			return false, nil, err
+		}
 		nc1, err := serverNetconf(vpcAServer1, sub1.VLAN, hashPolicy)
 		if err != nil {
 			return false, nil, fmt.Errorf("netconf for %s: %w", vpcAServer1.name, err)
@@ -429,7 +435,11 @@ func newOnReadyTest(ctx context.Context, testCtx *VPCPeeringTestCtx, _ *Connecti
 		attaches := make([]*vpcapi.VPCAttachment, 0, len(hostBGPServer.conns))
 		hostBGPConns := make([]*wiringapi.Connection, 0, len(hostBGPServer.conns))
 		for i := range hostBGPServer.conns {
-			attaches = append(attaches, makeVPCAttachment(hostBGPServer.conns[i].Name, vpcBName, "subnet-01"))
+			att, err := makeVPCAttachment(&hostBGPServer.conns[i], hostBGPServer.conns, vpcBName, "subnet-01")
+			if err != nil {
+				return false, nil, err
+			}
+			attaches = append(attaches, att)
 			hostBGPConns = append(hostBGPConns, &hostBGPServer.conns[i])
 		}
 		hostBGPParams := []HostBGPParams{
@@ -471,8 +481,14 @@ func newOnReadyTest(ctx context.Context, testCtx *VPCPeeringTestCtx, _ *Connecti
 			},
 		}
 		vpcC = vpc
-		att1 := makeVPCAttachment(vpcCServer1.conn.Name, vpcCName, "subnet-01")
-		att2 := makeVPCAttachment(vpcCServer2.conn.Name, vpcCName, "subnet-01")
+		att1, err := makeVPCAttachment(&vpcCServer1.conn, nil, vpcCName, "subnet-01")
+		if err != nil {
+			return false, nil, err
+		}
+		att2, err := makeVPCAttachment(&vpcCServer2.conn, nil, vpcCName, "subnet-01")
+		if err != nil {
+			return false, nil, err
+		}
 		nc1, err := serverNetconf(vpcCServer1, sub.VLAN, hashPolicy)
 		if err != nil {
 			return false, nil, fmt.Errorf("netconf for %s: %w", vpcCServer1.name, err)
@@ -507,7 +523,10 @@ func newOnReadyTest(ctx context.Context, testCtx *VPCPeeringTestCtx, _ *Connecti
 			},
 		}
 		singleServerVPCs[s.name] = vpc
-		att := makeVPCAttachment(s.conn.Name, vpcName, "subnet-01")
+		att, err := makeVPCAttachment(&s.conn, nil, vpcName, "subnet-01")
+		if err != nil {
+			return false, nil, err
+		}
 		nc, err := serverNetconf(s, sub.VLAN, hashPolicy)
 		if err != nil {
 			return false, nil, fmt.Errorf("netconf for %s: %w", s.name, err)
