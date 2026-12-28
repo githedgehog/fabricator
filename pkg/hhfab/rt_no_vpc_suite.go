@@ -159,6 +159,12 @@ func breakoutTest(ctx context.Context, testCtx *VPCPeeringTestCtx, _ *Connectivi
 					if portProfile.Breakout == nil {
 						continue
 					}
+					// a port disabled by the breakout of its neighbour has no default mode and can't be configured
+					if _, ok := defaultBreakouts[portName]; !ok {
+						slog.Debug("Skipping port disabled by the breakout of another port", "port", portName, "switch", agent.Name)
+
+						continue
+					}
 					// skip ports where portAutoNegs has sub-ports that won't be valid in any
 					// 1-offset breakout mode (we only test with 1-offset modes, which only
 					// generate sub-port /1); e.g. E1/1 configured as 2x400G with autoNeg on
