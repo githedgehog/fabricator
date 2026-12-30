@@ -166,6 +166,8 @@ if ! command -v sonic-cli >/dev/null 2>&1 && command -v nv >/dev/null 2>&1; then
         sx_cmd sx_api_router_uc_routes_dump_all.py
         sx_cmd sx_api_router_ecmp_dump.py
         sx_cmd sx_api_flex_acl_dump.py
+        # Installed ACL rules with their packet counters, per chain and port.
+        cl_cmd "Hardware" "sudo -n cl-acltool -L all"
 
         # Hardware counters, QoS and buffers, and table usage. Port counters
         # list only the non-zero ones.
